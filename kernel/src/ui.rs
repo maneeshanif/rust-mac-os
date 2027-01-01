@@ -1,16 +1,28 @@
 //! Desktop: menu bar, dock, animated windows and the built-in apps.
-use crate::{agent::{self, Agent}, clock, fs, gfx::Screen, interrupts::AI_RX, io::*, mem, net::Net, sched};
+use crate::{agent::{self, Agent}, apps::{Calc, Settings, Snake, THEMES}, clock, fs, gfx::Screen, interrupts::AI_RX, io::*, mem, net::Net, sched};
 use alloc::{format, string::{String, ToString}, vec::Vec};
 
-const TITLES: [&str; APPS] = ["Terminal", "Files", "Activity", "AI", "Editor"];
-const APPS: usize = 5;
-const COLORS: [u32; APPS] = [0x202228, 0x3696f0, 0x23a082, 0x8452eb, 0xf08a28];
-const GLYPHS: [&str; APPS] = [">_", "[]", "%", "*", "Aa"];
-const STEPS: i32 = 12;
+const TITLES: [&str; APPS] = ["Terminal", "Files", "Activity", "AI", "Editor", "Calculator", "Snake", "Settings"];
+const APPS: usize = 8;
+const COLORS: [u32; APPS] = [0x202228, 0x3696f0, 0x23a082, 0x8452eb, 0xf08a28, 0x3a3d46, 0x1f9d4c, 0x7d8290];
+const GLYPHS: [&str; APPS] = [">_", "[]", "%", "*", "Aa", "+=", "S~", "()"];
+const STEPS: i32 = 14;
+const BOOT: u64 = 220;
 const ICON: i32 = 56;
 
 #[derive(Clone, Copy)]
-struct Win { x: i32, y: i32, w: i32, h: i32, open: bool, shown: i32, zoomed: bool }
+struct Win { x: i32, y: i32, w: i32, h: i32, open: bool, shown: i32, zoomed: bool, minimized: bool, vis: (i32, i32, i32, i32) }
+
+/// Ease-out cubic: 0..=STEPS in, 0..=256 out.
+fn ease(t: i32) -> i32 {
+    let r = (STEPS - t) * 256 / STEPS;
+    256 - r * r / 256 * r / 256
+}
+fn lerp(a: i32, b: i32, t: i32) -> i32 { a + (b - a) * t / 256 }
+fn approach(cur: i32, to: i32) -> i32 {
+    let d = to - cur;
+    if d.abs() < 3 { to } else { cur + d * 2 / 5 + d.signum() }
+}
 
 pub struct Desktop {
     wins: [Win; APPS],
@@ -39,17 +51,30 @@ pub struct Desktop {
     pub dirty: bool,
     shift: bool,
     extended: bool,
+    calc: Calc,
+    snake: Snake,
+    settings: Settings,
+    mag: [i32; APPS],
+    bounce: [u64; APPS],
+    spotlight: Option<String>,
+    spot_t: i32,
+    toast: (String, u64, i32),
+    born: u64,
 }
 
-fn wallpaper(w: i32, h: i32) -> Vec<u32> {
+fn wallpaper(w: i32, h: i32, theme: usize) -> Vec<u32> {
+    const SKY: [[u32; 6]; 4] = [[22, 232, 24, 116, 64, 97], [8, 40, 30, 190, 80, 200], [10, 90, 40, 190, 50, 110], [30, 120, 32, 124, 40, 136]];
+    const HILLS: [[u32; 3]; 4] = [[0x5c3a78, 0x3e2c64, 0x241e48], [0x1f5f99, 0x17477a, 0x0f2f57], [0x2f7a52, 0x205c40, 0x123c2c], [0x585c68, 0x42454f, 0x2c2e36]];
+    let sky = SKY[theme];
     let mut v = Vec::with_capacity((w * h) as usize);
     // Two parabolas back to back make a smooth sine-like curve.
     let wave = |x: i32, off: i32| { let p = (x + off).rem_euclid(1024); let q = p % 512; let v = q * (512 - q) * 36 / 65536; if p < 512 { v } else { -v } };
     for y in 0..h {
         for x in 0..w {
             let t = y * 255 / h;
-            let mut c = (((22 + t * 210 / 255) << 16) | ((24 + t * 92 / 255) << 8) | (64 + t * 33 / 255)) as u32;
-            for (i, col) in [0x5c3a78u32, 0x3e2c64, 0x241e48].iter().enumerate() {
+            let ch = |i: usize| sky[i] + (sky[i + 1] - sky[i]) * t as u32 / 255;
+            let mut c = ch(0) << 16 | ch(2) << 8 | ch(4);
+            for (i, col) in HILLS[theme].iter().enumerate() {
                 let i = i as i32;
                 if y > h * (62 + 10 * i) / 100 + wave(x, i * 170) { c = *col; }
             }
@@ -57,6 +82,13 @@ fn wallpaper(w: i32, h: i32) -> Vec<u32> {
         }
     }
     v
+}
+
+fn ticks() -> u64 { sched::TICKS.load(core::sync::atomic::Ordering::Relaxed).max(1) }
+
+fn matches(query: &str) -> Vec<usize> {
+    let q = query.to_ascii_lowercase();
+    (0..APPS).filter(|&i| TITLES[i].to_ascii_lowercase().contains(&q)).collect()
 }
 
 fn push_wrapped(log: &mut Vec<String>, text: &str, width: usize) {
@@ -71,14 +103,19 @@ fn push_wrapped(log: &mut Vec<String>, text: &str, width: usize) {
 
 impl Desktop {
     pub fn new(screen: &Screen) -> Self {
-        let win = |i: i32| Win { x: 60 + i * 90, y: 60 + i * 50, w: 600, h: 380, open: i == 0, shown: if i == 0 { STEPS } else { 0 }, zoomed: false };
-        let mut d = Desktop { wins: [win(0), win(1), win(2), win(3), win(4)], order: [4, 3, 2, 1, 0], resize: None, cwd: String::new(),
+        let settings = Settings::load();
+        let win = |i: i32| {
+            let (x, y, w, h) = (60 + (i % 5) * 90, 60 + (i % 5) * 50, if i == 5 { 320 } else { 600 }, if i == 5 { 420 } else { 380 });
+            Win { x, y, w, h, open: false, shown: 0, zoomed: false, minimized: false, vis: (x, y, w, h) }
+        };
+        let mut d = Desktop { wins: core::array::from_fn(|i| win(i as i32)), order: [7, 6, 5, 4, 3, 2, 1, 0], resize: None, cwd: String::new(),
             files_dir: String::new(), edit_name: String::new(), edit_text: String::new(), edit_status: "", proposal: None,
             agent: Agent::default(), net: Net::new(), mx: screen.w / 2, my: screen.h / 2,
             down: false, drag: None, term: Vec::new(), input: String::new(), ai_log: Vec::new(), ai_input: String::new(),
-            ai_partial: Vec::new(), waiting: false, viewing: None, wall: wallpaper(screen.w, screen.h), dirty: true,
+            ai_partial: Vec::new(), waiting: false, viewing: None, wall: wallpaper(screen.w, screen.h, settings.theme), dirty: true, calc: Calc::default(), snake: Snake::default(), settings,
+            mag: [0; APPS], bounce: [0; APPS], spotlight: None, spot_t: 0, toast: (String::new(), 0, 0), born: ticks(),
             shift: false, extended: false };
-        d.print("NovaOS 0.3 kernel shell. Type 'help'.");
+        d.print("NovaOS 0.4 kernel shell. Type 'help'.");
         d
     }
 
@@ -87,8 +124,18 @@ impl Desktop {
         push_wrapped(&mut self.term, s, 70);
     }
 
+    fn notify(&mut self, text: &str) {
+        self.toast = (text.to_string(), ticks() + 300, self.toast.2);
+        self.dirty = true;
+    }
+
     fn open(&mut self, i: usize) {
-        self.wins[i].open = true;
+        if !self.wins[i].open {
+            self.bounce[i] = ticks();
+            // Start where the dock icon is, or slightly small after a close.
+            self.wins[i].open = true;
+        }
+        self.wins[i].minimized = false;
         self.raise(i);
     }
     fn raise(&mut self, i: usize) {
@@ -113,6 +160,7 @@ impl Desktop {
 
     fn answer(&mut self, text: &str) {
         self.waiting = false;
+        self.notify("AI replied");
         log(&format!("AI reply: {text}"));
         push_wrapped(&mut self.ai_log, &format!("AI: {text}"), 70);
         let wanted = text.lines().rev().find_map(|l| l.trim().strip_prefix("RUN: "));
@@ -131,6 +179,7 @@ impl Desktop {
         }
         for line in sched::take_console() {
             self.print(line.trim_end());
+            self.notify(line.trim_end());
             self.dirty = true;
         }
     }
@@ -156,7 +205,11 @@ impl Desktop {
         let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
         match cmd {
             "" => {}
-            "help" => self.print("files: ls cd pwd mkdir cat write rm edit sync format\nsystem: mem ps uptime vmtest lspci net tz date reboot shutdown\nprocesses: run <hello|count|spin|crash>  kill <pid>\nAI: ask <text>  ai url <http://..>  ai model <name>  ai off"),
+            "open" => match TITLES.iter().position(|t| t.eq_ignore_ascii_case(rest)) {
+                Some(i) => self.open(i),
+                None => self.print("apps: terminal files activity ai editor calculator snake settings"),
+            },
+            "help" => self.print("desktop: F1 search  open <app>\nfiles: ls cd pwd mkdir cat write rm edit sync format\nsystem: mem ps uptime vmtest lspci net tz date reboot shutdown\nprocesses: run <hello|count|spin|crash>  kill <pid>\nAI: ask <text>  ai url <http://..>  ai model <name>  ai off"),
             "ls" => for (n, len) in fs::list(&self.path(rest)) { self.print(&format!("{len:>7}  {n}")) },
             "pwd" => self.print(&format!("/{}", self.cwd)),
             "cd" => {
@@ -227,7 +280,17 @@ impl Desktop {
 
     pub fn key(&mut self, code: u8) {
         if code == 0xE0 { self.extended = true; return; }
-        if core::mem::take(&mut self.extended) { return; }
+        // Arrow keys arrive as extended codes; they steer Snake.
+        if core::mem::take(&mut self.extended) {
+            let dir = match code { 0x48 => b'w', 0x50 => b's', 0x4B => b'a', 0x4D => b'd', _ => return };
+            if self.focused() == Some(6) { self.snake.key(dir); }
+            return;
+        }
+        if code == 0x3B { // F1
+            self.spotlight = if self.spotlight.is_some() { None } else { Some(String::new()) };
+            self.dirty = true;
+            return;
+        }
         if code == 0x2A || code == 0x36 { self.shift = true; return; }
         if code == 0xAA || code == 0xB6 { self.shift = false; return; }
         if code & 0x80 != 0 { return; }
@@ -235,13 +298,30 @@ impl Desktop {
         const UP: &[u8] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
         let table = if self.shift { UP } else { LOW };
         let Some(&c) = table.get(code as usize) else { return };
-        let Some(f) = self.focused() else { return };
         self.dirty = true;
+        if let Some(query) = self.spotlight.as_mut() {
+            match c {
+                0x1b => self.spotlight = None,
+                8 => { query.pop(); }
+                32..=126 if query.len() < 20 => query.push(c as char),
+                b'\n' => {
+                    let hit = matches(query).first().copied();
+                    self.spotlight = None;
+                    if let Some(i) = hit { self.open(i); }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let Some(f) = self.focused() else { return };
+        if f == 5 { return self.calc.press(c); }
+        if f == 6 { return self.snake.key(c); }
         if f == 4 {
             match c {
                 8 => { self.edit_text.pop(); self.edit_status = "Esc saves"; }
                 0x1b => {
                     self.edit_status = match fs::write(&self.edit_name, self.edit_text.as_bytes()) { Ok(()) => "saved", Err(e) => e };
+                    self.notify(&format!("{}: {}", self.edit_name, self.edit_status));
                 }
                 b'\n' | 32..=126 if self.edit_text.len() < 16_000 => { self.edit_text.push(c as char); self.edit_status = "Esc saves"; }
                 _ => {}
@@ -280,6 +360,8 @@ impl Desktop {
 
     fn dock_x(&self, s: &Screen, i: usize) -> i32 { s.w / 2 - APPS as i32 * (ICON + 16) / 2 + i as i32 * (ICON + 16) + 8 }
 
+    fn icon_rect(&self, s: &Screen, i: usize) -> (i32, i32, i32, i32) { (self.dock_x(s, i), s.h - 72, ICON, ICON) }
+
     fn bounds(&self, s: &Screen, i: usize) -> (i32, i32, i32, i32) {
         let w = self.wins[i];
         if w.zoomed { (0, 28, s.w, s.h - 28 - 90) } else { (w.x, w.y, w.w, w.h) }
@@ -292,6 +374,8 @@ impl Desktop {
         let pressed = down && !self.down;
         self.down = down;
         if !down { self.drag = None; self.resize = None; }
+        if self.born != 0 { return; }
+        if pressed && self.spotlight.is_some() { self.spotlight = None; return; }
         if let Some(i) = self.resize {
             self.wins[i].w = (self.mx - self.wins[i].x).clamp(320, s.w);
             self.wins[i].h = (self.my - self.wins[i].y).clamp(200, s.h - 120);
@@ -303,8 +387,13 @@ impl Desktop {
         if !pressed { return; }
         for i in 0..APPS {
             let x = self.dock_x(s, i);
-            if self.mx >= x && self.mx < x + ICON && self.my >= s.h - 70 { self.open(i); return; }
+            if self.mx >= x && self.mx < x + ICON && self.my >= s.h - 72 {
+                self.wins[i].minimized = false;
+                self.open(i);
+                return;
+            }
         }
+        if self.my < 28 && self.mx >= s.w - 130 && self.mx < s.w - 60 { self.spotlight = Some(String::new()); return; }
         for k in (0..APPS).rev() {
             let i = self.order[k];
             let (x, y, w, h) = self.bounds(s, i);
@@ -312,13 +401,18 @@ impl Desktop {
             self.raise(i);
             if self.my < y + 30 {
                 match (self.mx - x - 8) / 20 {
-                    0 | 1 if self.mx >= x + 8 => self.wins[i].open = false, // close / minimize
+                    0 if self.mx >= x + 8 => { self.wins[i].open = false; self.wins[i].minimized = false; }
+                    1 => { self.wins[i].open = false; self.wins[i].minimized = true; }
                     2 => self.wins[i].zoomed = !self.wins[i].zoomed,
                     _ if !self.wins[i].zoomed => self.drag = Some((i, self.mx - x, self.my - y)),
                     _ => {}
                 }
             } else if self.mx >= x + w - 16 && self.my >= y + h - 16 && !self.wins[i].zoomed {
                 self.resize = Some(i);
+            } else if i == 5 {
+                self.calc.click(self.mx - x, self.my - y, w, h);
+            } else if i == 7 {
+                if self.settings.click(self.mx - x, self.my - y) { self.wall = wallpaper(s.w, s.h, self.settings.theme); }
             } else if i == 1 {
                 let row = (self.my - y - 40) / 22;
                 if self.viewing.is_some() { self.viewing = None; }
@@ -340,13 +434,50 @@ impl Desktop {
     }
 
     /// Advances animations; true while something is still moving.
-    pub fn step(&mut self) -> bool {
-        let mut moving = false;
-        for w in self.wins.iter_mut() {
-            let target = if w.open { STEPS } else { 0 };
-            if w.shown != target { w.shown += (target - w.shown).signum(); moving = true; }
+    pub fn step(&mut self, s: &Screen) -> bool {
+        let (mut moving, now, motion) = (false, ticks(), self.settings.motion);
+        if self.born != 0 {
+            if now >= self.born + BOOT { self.born = 0; self.open(0); }
+            return true;
         }
+        for i in 0..APPS {
+            let to = self.bounds(s, i);
+            let direct = !motion || self.drag.is_some_and(|d| d.0 == i) || self.resize == Some(i);
+            let icon = self.dock_x(s, i) + ICON / 2;
+            let dist = (self.mx - icon).abs();
+            let grow = if self.my > s.h - 90 { (30 - dist * 30 / 110).max(0) } else { 0 };
+            let m = if motion { approach(self.mag[i], grow) } else { grow };
+            moving |= m != self.mag[i];
+            self.mag[i] = m;
+            moving |= now < self.bounce[i] + 45;
+            let w = &mut self.wins[i];
+            let v = w.vis;
+            let next = if direct { to } else { (approach(v.0, to.0), approach(v.1, to.1), approach(v.2, to.2), approach(v.3, to.3)) };
+            moving |= next != v;
+            w.vis = next;
+            let target = if w.open { STEPS } else { 0 };
+            if w.shown != target {
+                w.shown = if motion { w.shown + (target - w.shown).signum() } else { target };
+                moving = true;
+            }
+        }
+        if self.focused() == Some(6) && self.spotlight.is_none() && self.wins[6].shown == STEPS { moving |= self.snake.step(now); }
+        let spot = if self.spotlight.is_some() { STEPS } else { 0 };
+        if self.spot_t != spot { self.spot_t = if motion { self.spot_t + (spot - self.spot_t).signum() * 2 } else { spot }; moving = true; }
+        let slide = if now < self.toast.1 { 300 } else { 0 };
+        if self.toast.2 != slide { self.toast.2 = if motion { approach(self.toast.2, slide) } else { slide }; moving = true; }
         moving
+    }
+
+    fn splash(&self, s: &mut Screen) {
+        let t = (ticks() - self.born) as i32;
+        s.rect(0, 0, s.w, s.h, 0x000000);
+        let (cx, cy) = (s.w / 2, s.h / 2 - 40);
+        let size = lerp(40, 96, ease((t / 4).min(STEPS)));
+        s.round(cx - size / 2, cy - size / 2, size, size, size / 4, THEMES[self.settings.theme].1, 255);
+        s.text(cx - 16, cy - 16, "N", 0xffffff, 4);
+        s.round(cx - 100, cy + 100, 200, 8, 4, 0x333333, 255);
+        s.round(cx - 100, cy + 100, (t * 200 / BOOT as i32).clamp(8, 200), 8, 4, 0xffffff, 255);
     }
 
     fn content(&self, s: &mut Screen, i: usize, x: i32, y: i32, w: i32, h: i32) {
@@ -389,6 +520,9 @@ impl Desktop {
                     s.text(x + 12, row + 26 + n as i32 * 20, &format!("{id:>3} {name:<10} {t} CPU ticks"), 0x222222, 1);
                 }
             }
+            5 => self.calc.draw(s, x, y, w, h, THEMES[self.settings.theme].1),
+            6 => self.snake.draw(s, x, y, w, h),
+            7 => self.settings.draw(s, x, y),
             4 => {
                 let mut lines = Vec::new();
                 push_wrapped(&mut lines, &format!("{}_", self.edit_text), cols);
@@ -403,36 +537,48 @@ impl Desktop {
         }
     }
 
+    fn window(&self, s: &mut Screen, i: usize, focused: bool) {
+        let (x, y, w, h) = self.wins[i].vis;
+        s.round(x - 2, y + 4, w + 4, h + 4, 14, 0, if focused { 80 } else { 40 });
+        s.round(x, y, w, h, 12, 0xf6f6f8, 255);
+        for (n, c) in [0xff5f57u32, 0xfebc2e, 0x28c840].iter().enumerate() {
+            s.round(x + 10 + n as i32 * 20, y + 9, 13, 13, 6, if focused { *c } else { 0xc8c8ce }, 255);
+        }
+        s.text(x + w / 2 - TITLES[i].len() as i32 * 4, y + 8, TITLES[i], 0x333333, 1);
+        s.rect(x, y + 30, w, 1, 0xd0d0d6);
+        self.content(s, i, x, y, w, h);
+        for d in [4, 8, 12] { s.rect(x + w - d, y + h - 4, 2, 2, 0x999999); s.rect(x + w - 4, y + h - d, 2, 2, 0x999999); }
+    }
+
     pub fn draw(&mut self, s: &mut Screen) {
+        if self.born != 0 { return self.splash(s); }
         s.back.copy_from_slice(&self.wall);
+        let focused = self.focused();
         for k in 0..APPS {
             let i = self.order[k];
             let shown = self.wins[i].shown;
             if shown == 0 { continue; }
-            let (x, y, w, h) = self.bounds(s, i);
-            if shown < STEPS {
-                // Fly between the dock icon and the window.
-                let (fx, fy) = (self.dock_x(s, i) + ICON / 2, s.h - 42);
-                let (gw, gh) = ((w * shown / STEPS).max(8), (h * shown / STEPS).max(8));
-                let cx = fx + (x + w / 2 - fx) * shown / STEPS;
-                let cy = fy + (y + h / 2 - fy) * shown / STEPS;
-                s.round(cx - gw / 2, cy - gh / 2, gw, gh, 12, 0xf8f8fa, 200);
-                continue;
-            }
-            s.round(x - 2, y + 4, w + 4, h + 4, 14, 0, 60);
-            s.round(x, y, w, h, 12, 0xf6f6f8, 255);
-            for (n, c) in [0xff5f57u32, 0xfebc2e, 0x28c840].iter().enumerate() {
-                s.round(x + 10 + n as i32 * 20, y + 9, 13, 13, 6, *c, 255);
-            }
-            s.text(x + w / 2 - TITLES[i].len() as i32 * 4, y + 8, TITLES[i], 0x333333, 1);
-            s.rect(x, y + 30, w, 1, 0xd0d0d6);
-            self.content(s, i, x, y, w, h);
-            for d in [4, 8, 12] { s.rect(x + w - d, y + h - 4, 2, 2, 0x999999); s.rect(x + w - 4, y + h - d, 2, 2, 0x999999); }
+            if shown == STEPS { self.window(s, i, focused == Some(i)); continue; }
+            let t = ease(shown);
+            let (x, y, w, h) = self.wins[i].vis;
+            let from = (x - 2, y, w + 4, h + 8);
+            // Minimized windows and first opens fly to or from the dock; closed ones shrink in place.
+            let to = if self.wins[i].minimized || self.wins[i].open {
+                let d = self.icon_rect(s, i);
+                (lerp(d.0, from.0, t), lerp(d.1, from.1, t), lerp(d.2, from.2, t), lerp(d.3, from.3, t))
+            } else {
+                let (nw, nh) = (lerp(from.2 * 7 / 10, from.2, t), lerp(from.3 * 7 / 10, from.3, t));
+                (from.0 + (from.2 - nw) / 2, from.1 + (from.3 - nh) / 2, nw, nh)
+            };
+            s.begin_layer();
+            self.window(s, i, true);
+            s.end_layer(from, to, (t.clamp(0, 256) * 255 / 256) as u32);
         }
         // Menu bar
         s.round(0, 0, s.w, 28, 0, 0xf4f4fa, 220);
         s.text(12, 6, "Nova", 0x000000, 1);
         s.text(68, 6, self.focused().map_or("Desktop", |i| TITLES[i]), 0x333333, 1);
+        s.text(s.w - 124, 6, "Search", 0x333333, 1);
         let (hour, minute) = clock::now();
         s.text(s.w - 52, 6, &format!("{hour:02}:{minute:02}"), 0x333333, 1);
         // Dock with magnification
@@ -440,14 +586,36 @@ impl Desktop {
         s.round(s.w / 2 - tray / 2, s.h - 80, tray, 72, 20, 0xffffff, 90);
         for i in 0..APPS {
             let x = self.dock_x(s, i);
-            let dist = (self.mx - (x + ICON / 2)).abs();
-            let grow = if self.my > s.h - 90 { (26 - dist * 26 / 100).max(0) } else { 0 };
+            let grow = self.mag[i];
+            // A newly opened app hops twice in the dock.
+            let age = ticks().saturating_sub(self.bounce[i]) as i32;
+            let hop = if self.bounce[i] != 0 && age < 44 && self.settings.motion { let p = age % 22; p * (22 - p) / 6 } else { 0 };
             let size = ICON + grow;
-            let (ix, iy) = (x - grow / 2, s.h - 16 - size);
+            let (ix, iy) = (x - grow / 2, s.h - 16 - size - hop);
             s.round(ix, iy, size, size, size / 4, COLORS[i], 255);
             let scale = 2;
             s.text(ix + size / 2 - GLYPHS[i].len() as i32 * 4 * scale, iy + size / 2 - 8 * scale, GLYPHS[i], 0xffffff, scale);
-            if self.wins[i].open { s.round(x + ICON / 2 - 2, s.h - 14, 5, 5, 2, 0xffffff, 255); }
+            if self.wins[i].open || self.wins[i].minimized { s.round(x + ICON / 2 - 2, s.h - 14, 5, 5, 2, 0xffffff, 255); }
+        }
+        if self.toast.2 > 0 {
+            let x = s.w - self.toast.2;
+            s.round(x, 40, 288, 52, 12, 0xffffff, 230);
+            s.text(x + 12, 48, "Nova", 0x0a6ef0, 1);
+            s.text(x + 12, 68, &self.toast.0.chars().take(33).collect::<String>(), 0x222222, 1);
+        }
+        if self.spot_t > 0 {
+            let t = ease(self.spot_t.min(STEPS));
+            let query = self.spotlight.as_deref().unwrap_or("");
+            let hits = matches(query);
+            let (x, y) = (s.w / 2 - 210, lerp(100, 140, t));
+            let a = (t * 240 / 256) as u32;
+            s.round(x, y, 420, 52 + hits.len() as i32 * 28, 14, 0xf4f4fa, a);
+            s.text(x + 16, y + 10, &format!("{query}_"), 0x202228, 2);
+            for (n, i) in hits.iter().enumerate() {
+                let row = y + 48 + n as i32 * 28;
+                if n == 0 { s.round(x + 8, row, 404, 26, 8, 0x0a6ef0, a); }
+                s.text(x + 18, row + 5, TITLES[*i], if n == 0 { 0xffffff } else { 0x222222 }, 1);
+            }
         }
         // Pointer
         for row in 0..16 {

@@ -59,3 +59,9 @@ Use a virtual machine. `format yes` overwrites the first ATA disk.
     sudo apt install grub-pc-bin grub-efi-amd64-bin xorriso mtools
     rustup component add rust-src
     ./build-iso.sh
+
+## New in 0.4: motion and apps
+- Boot splash, windows that fly to and from the dock, fade on close, smooth zoom
+- Dock magnification and launch hop, sliding notifications
+- F1 (or "Search" in the menu bar) finds and opens apps; `open <app>` does the same in Terminal
+- Calculator, Snake, and Settings (4 themes, animations on/off, clock offset)

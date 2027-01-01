@@ -5,6 +5,7 @@
 extern crate alloc;
 
 mod agent;
+mod apps;
 mod clock;
 mod disk;
 mod fs;
@@ -154,8 +155,8 @@ pub extern "C" fn kmain(info: *const u8) -> ! {
         desk.background();
         sched::reap();
         let tick = sched::TICKS.load(Ordering::Relaxed);
-        if tick >= last_frame + 3 {
-            let moving = desk.step();
+        if tick >= last_frame + 2 {
+            let moving = desk.step(&screen);
             if moving || desk.dirty || sched::uptime() != last_second {
                 desk.dirty = false;
                 last_second = sched::uptime();

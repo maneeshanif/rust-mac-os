@@ -2,12 +2,12 @@
 use alloc::{vec, vec::Vec};
 use font8x8::UnicodeFonts;
 
-pub struct Screen { pub w: i32, pub h: i32, front: *mut u8, pitch: usize, bytes: usize, pub back: Vec<u32> }
+pub struct Screen { pub w: i32, pub h: i32, front: *mut u8, pitch: usize, bytes: usize, pub back: Vec<u32>, spare: Vec<u32> }
 
 impl Screen {
     pub fn new(addr: u64, pitch: u32, w: u32, h: u32, bpp: u8) -> Self {
         Screen { w: w as i32, h: h as i32, front: addr as *mut u8, pitch: pitch as usize,
-            bytes: bpp as usize / 8, back: vec![0; (w * h) as usize] }
+            bytes: bpp as usize / 8, back: vec![0; (w * h) as usize], spare: vec![0; (w * h) as usize] }
     }
     pub fn present(&self) {
         let w = self.w as usize;
@@ -22,6 +22,27 @@ impl Screen {
                         core::ptr::copy_nonoverlapping(c.to_le_bytes().as_ptr(), line.add(x * 3), 3);
                     }
                 }
+            }
+        }
+    }
+    /// Starts drawing into an off-screen copy, so a whole window can be scaled or faded.
+    pub fn begin_layer(&mut self) {
+        self.spare.copy_from_slice(&self.back);
+        core::mem::swap(&mut self.back, &mut self.spare);
+    }
+    /// Composites rectangle `from` of the layer into rectangle `to` of the screen.
+    pub fn end_layer(&mut self, from: (i32, i32, i32, i32), to: (i32, i32, i32, i32), alpha: u32) {
+        core::mem::swap(&mut self.back, &mut self.spare);
+        let (tx, ty, tw, th) = to;
+        if tw <= 0 || th <= 0 { return; }
+        for y in ty.max(0)..(ty + th).min(self.h) {
+            let sy = from.1 + (y - ty) * from.3 / th;
+            if sy < 0 || sy >= self.h { continue; }
+            for x in tx.max(0)..(tx + tw).min(self.w) {
+                let sx = from.0 + (x - tx) * from.2 / tw;
+                if sx < 0 || sx >= self.w { continue; }
+                let c = self.spare[(sy * self.w + sx) as usize];
+                self.put(x, y, c, alpha);
             }
         }
     }
