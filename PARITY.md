@@ -13,7 +13,7 @@ All three other systems have every row, except where noted.
 | 5 | Disk encryption | DONE | 0.8 |
 | 6 | File manager: create, rename, copy, move, delete | DONE | 0.8 |
 | 7 | Trash: delete and restore from the file manager | DONE | 0.9 |
-| 8 | Copy and paste (whole text, no selection yet) | PARTIAL | next |
+| 8 | Copy and paste, with text selection in Editor and Terminal | DONE | 0.11 |
 | 9 | Screenshots | DONE | 0.8 |
 | 10 | Window snapping | DONE | 0.8 |
 | 11 | Search for files by name, not only apps | DONE | 0.8 |

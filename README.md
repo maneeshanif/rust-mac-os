@@ -1,4 +1,21 @@
-# NovaOS 0.9
+# NovaOS 0.11
+
+## New in 0.11
+
+- Mac-style motion: the minimise "genie" effect, windows growing out of the dock, a bouncing dock icon and a fade on sign-in
+- Text selection: drag or Shift+arrows in Editor, drag lines in Terminal
+- Disk safety: NovaOS only writes to a blank disk or its own, never to a disk holding Windows or other data
+- `hardware-check.cmd` reports what is in your PC (it only reads)
+
+## New in 0.10: a Mac-style desktop
+
+- Close, minimise and zoom lights on the left of each window, with centred titles
+- A global menu bar: Nova menu, app name, File, Edit, View, Window and Help
+- About This Nova, date and time in the menu bar
+- A dock that magnifies and spreads its icons, with a Trash
+- A Nova Disk icon on the desktop
+- New flowing wallpapers, a blue accent and a cleaner light and dark theme
+
 
 A Mac-style, AI-native operating system in Rust, with original artwork.
 

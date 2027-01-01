@@ -8,3 +8,4 @@ nova-disk.img
 _to_delete/
 
 signing.key
+hardware-report.txt

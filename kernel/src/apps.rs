@@ -194,6 +194,6 @@ impl Settings {
         s.text(f, Face::Regular, 13, s.w - 104, 279, &format!("{h:02}:{m:02}"), t.text);
         s.round(s.w - 58, 274, 30, 28, 6, t.side, 255);
         s.text(f, Face::Regular, 15, s.w - 48, 277, "+", t.text);
-        s.text(f, Face::Regular, 11, 16, s.h - 24, &format!("NovaOS 0.9  \u{b7}  running {} s  \u{b7}  Inter, JetBrains Mono, Lucide", sched::uptime()), t.muted);
+        s.text(f, Face::Regular, 11, 16, s.h - 24, &format!("NovaOS 0.11  \u{b7}  running {} s  \u{b7}  Inter, JetBrains Mono, Lucide", sched::uptime()), t.muted);
     }
 }

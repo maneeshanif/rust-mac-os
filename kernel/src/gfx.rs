@@ -172,6 +172,30 @@ impl Canvas {
         }
     }
 
+    /// The Mac "genie": pours `src`, drawn at `from`, into the dock slot `to`.
+    /// `m` runs from 0 (whole window) to 256 (gone into the dock).
+    pub fn genie(&mut self, src: &Canvas, from: (i32, i32, i32, i32), to: (i32, i32, i32, i32), m: i32) {
+        let ((x, y, w, h), (dx, dy, dw, dh)) = (from, to);
+        let lerp = |a: i32, b: i32, t: i32| a + (b - a) * t / 256;
+        // First the sides bend towards the icon, then the whole sheet slides in.
+        let bend = (m * 256 / 110).clamp(0, 256);
+        let slide = ((m - 60) * 256 / 196).clamp(0, 256);
+        let top = lerp(y, dy + dh / 2, slide * slide / 256);
+        let bottom = lerp(y + h, dy + dh, (m * 256 / 140).clamp(0, 256));
+        if bottom <= top { return; }
+        for row in top.max(0)..bottom.min(self.h) {
+            let sy = ((row - top) * src.h / (bottom - top)).min(src.h - 1);
+            let down = ((row - y) * 256 / (dy - y).max(1)).clamp(0, 256);
+            let curve = down * down / 256 * (768 - 2 * down) / 256 * bend / 256;
+            let (left, right) = (lerp(x, dx, curve), lerp(x + w, dx + dw, curve));
+            if right <= left { continue; }
+            for px in left.max(0)..right.min(self.w) {
+                let c = src.px[(sy * src.w + ((px - left) * src.w / (right - left)).min(src.w - 1)) as usize];
+                self.px[(row * self.w + px) as usize] = c;
+            }
+        }
+    }
+
     /// Two-pass box blur, used once to frost the wallpaper behind the bar and dock.
     pub fn blurred(&self, r: i32) -> Canvas {
         let pass = |src: &[u32], w: i32, h: i32| {

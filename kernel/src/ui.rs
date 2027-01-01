@@ -10,12 +10,16 @@ const ART: [&[u8]; APPS] = [
     include_bytes!("../assets/apps/snake.rgba"), include_bytes!("../assets/apps/settings.rgba"),
 ];
 const TITLE: i32 = 36;
-const STEPS: i32 = 14;
+/// Length of a window animation. Opening covers two steps per timer tick (10 ms),
+/// the genie one and closing three.
+const STEPS: i32 = 40;
 const BOOT: u64 = 220;
 const ICON: i32 = 52;
+const TRASH: &[u8] = include_bytes!("../assets/apps/trash.rgba");
+const DISK: &[u8] = include_bytes!("../assets/apps/disk.rgba");
 
 #[derive(Clone, Copy)]
-struct Win { x: i32, y: i32, w: i32, h: i32, open: bool, shown: i32, zoomed: bool, snap: u8, minimized: bool, vis: (i32, i32, i32, i32) }
+struct Win { x: i32, y: i32, w: i32, h: i32, open: bool, shown: i32, zoomed: bool, snap: u8, minimized: bool, genie: bool, vis: (i32, i32, i32, i32) }
 
 /// Ease-out cubic: 0..=STEPS in, 0..=256 out.
 fn ease(t: i32) -> i32 {
@@ -57,6 +61,26 @@ pub struct Desktop {
     fetching: bool,
     magnify: bool,
     contrast: bool,
+    last_step: u64,
+    locked_view: Option<Canvas>,
+    fade: Option<Canvas>,
+    faded_at: u64,
+    unfaded: bool,
+    /// Editor caret and selection anchor, as character positions.
+    caret: usize,
+    anchor: Option<usize>,
+    edit_top: usize,
+    /// Width of one editor column in pixels, and columns per line, from the last draw.
+    column: (i32, usize),
+    /// Selected terminal lines (first clicked, last dragged to).
+    term_sel: Option<(usize, usize)>,
+    /// The window whose text is being dragged over, and where the drag began.
+    selecting: Option<(usize, usize, i32)>,
+    /// The open menu, if any.
+    menu: Option<usize>,
+    about: bool,
+    /// The pointer is over the focused window's close, minimise and zoom lights.
+    lights: bool,
     wall: Canvas,
     frost: Canvas,
     fonts: Fonts,
@@ -75,6 +99,7 @@ pub struct Desktop {
     snake: Snake,
     settings: Settings,
     mag: [i32; APPS],
+    trash_mag: i32,
     bounce: [u64; APPS],
     spotlight: Option<String>,
     spot_t: i32,
@@ -82,18 +107,28 @@ pub struct Desktop {
     born: u64,
 }
 
+/// Flowing ribbons of colour over a gradient, drawn once.
 fn wallpaper(w: i32, h: i32, style: usize) -> Canvas {
-    let [top, bottom, hill] = WALLS[style].1;
+    let colors = WALLS[style].1;
     let mut c = Canvas::new(w, h);
-    // Two parabolas back to back make a smooth sine-like curve.
-    let wave = |x: i32, off: i32, period: i32| { let p = (x + off).rem_euclid(period); let half = period / 2; let q = p % half; let v = q * (half - q) * 160 / (half * half); if p < half { v } else { -v } };
+    // Two parabolas back to back make a smooth sine-like curve, -256..=256.
+    let wave = |x: i32, period: i32| { let p = x.rem_euclid(period); let half = period / 2; let q = p % half; let v = q * (half - q) * 1024 / (half * half); if p < half { v } else { -v } };
+    // Top edge of each ribbon for every column.
+    let edges: Vec<[i32; 4]> = (0..w).map(|x| core::array::from_fn(|i| {
+        let i = i as i32;
+        h * (38 + 15 * i) / 100 - x * h / (w * 5) + wave(x + 420 + i * 260, w * (13 - i) / 9) * h / (2600 + i * 300)
+            + wave(x + i * 530, w * 7 / 11) * h / 9000
+    })).collect();
     for y in 0..h {
-        let sky = mix(top, bottom, (y * 255 / h) as u32);
+        let sky = mix(colors[0], colors[1], (y * 255 / h) as u32);
         for x in 0..w {
             let mut px = sky;
-            for i in 0..3 {
-                let edge = h * (60 + 11 * i) / 100 + wave(x, i * 330, 1500 - i * 260);
-                if y >= edge - 1 { px = mix(px, mix(bottom, hill, 100 + 77 * i as u32), if y >= edge { 255 } else { 128 }); }
+            for (i, &edge) in edges[x as usize].iter().enumerate() {
+                let depth = y - edge;
+                if depth < -1 { continue; }
+                // Bright at the crest, fading into the ribbon below it.
+                let shade = mix(colors[2 + i], colors[1 + i], (depth * 255 / (h * 2 / 5)).clamp(0, 190) as u32);
+                px = mix(px, shade, if depth >= 1 { 255 } else { (depth + 2) as u32 * 85 });
             }
             // A little noise hides banding.
             let n = ((x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663)) >> 7) & 3;
@@ -103,12 +138,46 @@ fn wallpaper(w: i32, h: i32, style: usize) -> Canvas {
     c
 }
 
+const BAR_H: i32 = 28;
+const FADE: u64 = 35;
+const MENUS: [&str; 5] = ["File", "Edit", "View", "Window", "Help"];
+/// (label, command) for each menu; 0 is the system menu under the logo.
+const ITEMS: [&[(&str, &str)]; 6] = [
+    &[("About This Nova", "about"), ("System Settings", "settings"), ("Lock Screen", "lock"), ("Log Out", "logout"), ("Restart", "reboot"), ("Shut Down", "shutdown")],
+    &[("New File", "newfile"), ("New Folder", "newfolder"), ("Open Files", "files"), ("Take Screenshot", "shot"), ("Close Window", "close")],
+    &[("Copy", "copy"), ("Cut", "cut"), ("Paste", "paste"), ("Select All", "all")],
+    &[("Magnifier", "magnify"), ("High Contrast", "contrast"), ("Dark Appearance", "dark")],
+    &[("Minimize", "min"), ("Zoom", "zoom"), ("Move to Left Half", "left"), ("Move to Right Half", "right")],
+    &[("Search", "search"), ("Terminal Commands", "help")],
+];
+const MENU_W: i32 = 210;
+const ROW_H: i32 = 26;
+
 fn ticks() -> u64 { sched::TICKS.load(core::sync::atomic::Ordering::Relaxed).max(1) }
 
 fn matches(query: &str) -> Vec<usize> {
     let q = query.to_ascii_lowercase();
     (0..APPS).filter(|&i| TITLES[i].to_ascii_lowercase().contains(&q)).collect()
 }
+
+/// Splits text into editor lines of at most `width` characters: (start, length).
+fn layout(text: &str, width: usize) -> Vec<(usize, usize)> {
+    let (mut lines, mut start, mut len, mut at) = (Vec::new(), 0, 0, 0);
+    for ch in text.chars() {
+        if ch == '\n' {
+            lines.push((start, len));
+            (start, len) = (at + 1, 0);
+        } else {
+            if len == width { lines.push((start, len)); (start, len) = (at, 0); }
+            len += 1;
+        }
+        at += 1;
+    }
+    lines.push((start, len));
+    lines
+}
+fn byte_at(text: &str, index: usize) -> usize { text.char_indices().nth(index).map_or(text.len(), |(b, _)| b) }
+fn line_of(lines: &[(usize, usize)], caret: usize) -> usize { lines.iter().rposition(|&(start, _)| start <= caret).unwrap_or(0) }
 
 fn push_wrapped(log: &mut Vec<String>, text: &str, width: usize) {
     for line in text.split('\n') {
@@ -125,7 +194,7 @@ impl Desktop {
         let settings = Settings::load();
         let win = |i: i32| {
             let (x, y, w, h) = (60 + (i % 5) * 90, 60 + (i % 5) * 50, if i == 5 { 320 } else { 600 }, if i == 5 { 420 } else { 380 });
-            Win { x, y, w, h, open: false, shown: 0, zoomed: false, snap: 0, minimized: false, vis: (x, y, w, h) }
+            Win { x, y, w, h, open: false, shown: 0, zoomed: false, snap: 0, minimized: false, genie: false, vis: (x, y, w, h) }
         };
         let wall = wallpaper(screen.w, screen.h, settings.wall);
         let frost = wall.blurred(14);
@@ -133,8 +202,8 @@ impl Desktop {
             files: Files::default(), clip: String::new(), ctrl: false, shoot: false, edit_name: String::new(), edit_text: String::new(), edit_status: "", proposal: None,
             agent: Agent::default(), net: Net::new(), mx: screen.w / 2, my: screen.h / 2,
             down: false, drag: None, term: Vec::new(), input: String::new(), ai_log: Vec::new(), ai_input: String::new(),
-            ai_partial: Vec::new(), waiting: false, fetching: false, magnify: false, contrast: false, wall, frost, fonts: Fonts::new(), cache: Default::default(), stale: [true; APPS], last_focus: None, dirty: true, calc: Calc::default(), history: Vec::new(), gate: Gate::new(), user: String::new(), admin: false, idle_since: ticks(), snake: Snake::default(), settings,
-            mag: [0; APPS], bounce: [0; APPS], spotlight: None, spot_t: 0, toast: (String::new(), 0, 0), born: ticks(),
+            ai_partial: Vec::new(), waiting: false, fetching: false, magnify: false, contrast: false, menu: None, about: false, lights: false, last_step: 0, locked_view: None, fade: None, faded_at: 0, unfaded: false, caret: 0, anchor: None, edit_top: 0, column: (8, 60), term_sel: None, selecting: None, wall, frost, fonts: Fonts::new(), cache: Default::default(), stale: [true; APPS], last_focus: None, dirty: true, calc: Calc::default(), history: Vec::new(), gate: Gate::new(), user: String::new(), admin: false, idle_since: ticks(), snake: Snake::default(), settings,
+            mag: [0; APPS], trash_mag: 0, bounce: [0; APPS], spotlight: None, spot_t: 0, toast: (String::new(), 0, 0), born: ticks(),
             shift: false, extended: false };
         d
     }
@@ -142,6 +211,7 @@ impl Desktop {
     fn print(&mut self, s: &str) {
         log(s);
         push_wrapped(&mut self.term, s, 70);
+        self.term_sel = None;
         self.stale[0] = true;
     }
 
@@ -152,8 +222,8 @@ impl Desktop {
 
     fn open(&mut self, i: usize) {
         if !self.wins[i].open {
-            self.bounce[i] = ticks();
-            // Start where the dock icon is, or slightly small after a close.
+            // A minimised app is already running, so its icon does not bounce.
+            if !self.wins[i].minimized { self.bounce[i] = ticks(); self.wins[i].genie = false; }
             self.wins[i].open = true;
         }
         self.wins[i].minimized = false;
@@ -283,7 +353,7 @@ impl Desktop {
         self.term.clear(); self.history.clear(); self.input.clear(); self.ai_input.clear(); self.ai_log.clear(); self.ai_partial.clear();
         self.proposal = None; self.waiting = false; self.agent = Agent::default(); self.cwd.clear(); self.files = Files::default(); self.clip.clear();
         self.edit_name.clear(); self.edit_text.clear(); self.calc = Calc::default(); self.spotlight = None; self.toast = (String::new(), 0, 0);
-        self.user.clear(); self.admin = false; self.fetching = false; self.magnify = false; self.contrast = false;
+        self.user.clear(); self.admin = false; self.fetching = false; self.menu = None; self.about = false; self.caret = 0; self.anchor = None; self.term_sel = None; self.selecting = None; self.magnify = false; self.contrast = false;
         self.dirty = true;
     }
 
@@ -295,7 +365,11 @@ impl Desktop {
                 fs::format_if_blank();
                 let _ = fs::sync();
                 self.contrast = fs::read(&format!("home/{}/.contrast", self.user)).as_deref() == Some(b"on");
-                self.print(&format!("NovaOS 0.9. Signed in as {}. Type 'help' for commands.", self.user));
+                self.print(&format!("NovaOS 0.11. Signed in as {}. Type 'help' for commands.", self.user));
+                if !crate::disk::writable() {
+                    self.print("No blank or NovaOS disk found, so nothing will be saved.");
+                    self.print("Disks holding Windows or other data are never written to.");
+                }
                 self.open(0);
             }
             Event::Done(msg) => { security::audit(&self.user, &msg); self.print(&msg); }
@@ -332,10 +406,75 @@ impl Desktop {
         self.cwd = keep;
     }
 
+    fn selection(&self) -> Option<(usize, usize)> {
+        self.anchor.filter(|&a| a != self.caret).map(|a| (a.min(self.caret), a.max(self.caret)))
+    }
+
+    /// Replaces the selection (or nothing) at the caret with `new`.
+    fn type_over(&mut self, new: &str) {
+        let (from, to) = self.selection().unwrap_or((self.caret, self.caret));
+        let (a, b) = (byte_at(&self.edit_text, from), byte_at(&self.edit_text, to));
+        let room = 16_000usize.saturating_sub(self.edit_text.len() - (b - a));
+        let new = &new[..byte_at(new, new.chars().count().min(room))];
+        if new.len() > room { return; }
+        self.edit_text.replace_range(a..b, new);
+        self.caret = from + new.chars().count();
+        self.anchor = None;
+        self.edit_status = "Esc saves";
+    }
+
+    fn move_caret(&mut self, to: usize, extend: bool) {
+        if extend { self.anchor.get_or_insert(self.caret); } else { self.anchor = None; }
+        self.caret = to.min(self.edit_text.chars().count());
+    }
+
+    /// Arrow, Home, End and Delete keys in the editor.
+    fn editor_key(&mut self, code: u8) {
+        let lines = layout(&self.edit_text, self.column.1);
+        let row = line_of(&lines, self.caret);
+        let (start, len) = lines[row];
+        let col = self.caret - start;
+        let on = |r: usize| lines[r].0 + col.min(lines[r].1);
+        let to = match code {
+            0x4B => self.caret.saturating_sub(1),
+            0x4D => self.caret + 1,
+            0x48 => if row > 0 { on(row - 1) } else { 0 },
+            0x50 => if row + 1 < lines.len() { on(row + 1) } else { start + len },
+            0x47 => start,
+            0x4F => start + len,
+            0x53 => {
+                if self.selection().is_none() {
+                    if self.caret >= self.edit_text.chars().count() { return; }
+                    self.anchor = Some(self.caret + 1);
+                }
+                return self.type_over("");
+            }
+            _ => return,
+        };
+        self.move_caret(to, self.shift);
+    }
+
+    /// The editor position or terminal line under a point of window `i`.
+    fn text_at(&self, i: usize, cx: i32, cy: i32, h: i32) -> usize {
+        if i == 4 {
+            let lines = layout(&self.edit_text, self.column.1);
+            let row = (self.edit_top + ((cy - 66).max(0) / 19) as usize).min(lines.len() - 1);
+            let col = ((cx - 56 + self.column.0 / 2).max(0) / self.column.0.max(1)) as usize;
+            lines[row].0 + col.min(lines[row].1)
+        } else {
+            let rows = ((h - TITLE - 40) / 19).max(1) as usize;
+            let first = self.term.len().saturating_sub(rows);
+            (first + ((cy - TITLE - 8).max(0) / 19) as usize).min(self.term.len().saturating_sub(1))
+        }
+    }
+
     fn edit(&mut self, path: String) {
         if !self.may(&path, false) { self.print("permission denied"); return; }
         self.edit_text = String::from_utf8_lossy(&fs::read(&path).unwrap_or_default()).to_string();
         self.edit_name = path;
+        self.caret = self.edit_text.chars().count();
+        self.anchor = None;
+        self.edit_top = 0;
         self.edit_status = "Esc saves";
         self.open(4);
     }
@@ -515,7 +654,7 @@ impl Desktop {
             "history" => lines(self.history.clone()),
             "whoami" => format!("{}\n", self.user),
             "log" if self.admin => security::log(),
-            "uname" => if rest == "-a" { "NovaOS 0.9 x86_64 (own Rust kernel, not Linux)\n".to_string() } else { "NovaOS\n".to_string() },
+            "uname" => if rest == "-a" { "NovaOS 0.11 x86_64 (own Rust kernel, not Linux)\n".to_string() } else { "NovaOS\n".to_string() },
             "man" => format!("{}\n", unix::man(rest).ok_or("no manual entry (try: man grep, man pipe)")?),
             _ if unix::is_filter(cmd) => {
                 // "grep text file" or "wc file": the last word is the file if it exists.
@@ -599,6 +738,7 @@ impl Desktop {
             self.stale[f] = true;
             if self.ctrl { return self.snap(f, code); }
             match (f, code) {
+                (4, _) => self.editor_key(code),
                 (1, 0x48) => self.files.step(-1, &self.user, self.admin),
                 (1, 0x50) => self.files.step(1, &self.user, self.admin),
                 (1, 0x53) => { self.files.key(b'd', &self.user, self.admin); }
@@ -648,6 +788,11 @@ impl Desktop {
         if self.ctrl && c.to_ascii_lowercase() == b'm' { self.magnify = !self.magnify; return; }
         let Some(f) = self.focused() else { return };
         self.stale[f] = true;
+        if self.ctrl && f == 4 && c.to_ascii_lowercase() == b'a' {
+            self.anchor = Some(0);
+            self.caret = self.edit_text.chars().count();
+            return;
+        }
         if self.ctrl { return self.clipboard(f, c.to_ascii_lowercase()); }
         if f == 1 {
             if let Act::Edit(p) = self.files.key(c, &self.user, self.admin) { self.edit(p) }
@@ -657,12 +802,18 @@ impl Desktop {
         if f == 6 { return self.snake.key(c); }
         if f == 4 {
             match c {
-                8 => { self.edit_text.pop(); self.edit_status = "Esc saves"; }
+                8 => {
+                    if self.selection().is_none() {
+                        if self.caret == 0 { return; }
+                        self.anchor = Some(self.caret - 1);
+                    }
+                    self.type_over("");
+                }
                 0x1b => {
                     self.edit_status = match self.write_file(&self.edit_name.clone(), self.edit_text.as_bytes()) { Ok(()) => "saved", Err(e) => e };
                     self.notify(&format!("{}: {}", self.edit_name, self.edit_status));
                 }
-                b'\n' | 32..=126 if self.edit_text.len() < 16_000 => { self.edit_text.push(c as char); self.edit_status = "Esc saves"; }
+                b'\n' | 32..=126 => self.type_over((c as char).encode_utf8(&mut [0; 4])),
                 _ => {}
             }
             return;
@@ -696,15 +847,21 @@ impl Desktop {
     fn clipboard(&mut self, f: usize, c: u8) {
         if f == 1 { self.files.key(c, &self.user, self.admin); return; }
         match (f, c) {
-            (0, b'c') => self.clip = if self.input.is_empty() { self.term.iter().rev().find(|l| !l.starts_with('$')).cloned().unwrap_or_default() } else { self.input.clone() },
+            (0, b'c') => self.clip = match self.term_sel {
+                Some((a, b)) if !self.term.is_empty() => self.term[a.min(b)..=a.max(b).min(self.term.len() - 1)].join("\n"),
+                _ if self.input.is_empty() => self.term.iter().rev().find(|l| !l.starts_with('$')).cloned().unwrap_or_default(),
+                _ => self.input.clone(),
+            },
             (0, b'x') => self.clip = core::mem::take(&mut self.input),
             (3, b'c') => self.clip = self.ai_log.last().map(|l| l.trim_start_matches("AI: ").to_string()).unwrap_or_default(),
-            (4, b'c') => self.clip = self.edit_text.clone(),
-            (4, b'x') => { self.clip = core::mem::take(&mut self.edit_text); self.edit_status = "Esc saves"; }
+            (4, b'c') | (4, b'x') => {
+                let (from, to) = self.selection().unwrap_or((0, self.edit_text.chars().count()));
+                self.clip = self.edit_text[byte_at(&self.edit_text, from)..byte_at(&self.edit_text, to)].to_string();
+                if c == b'x' { self.anchor = Some(from); self.caret = to; self.type_over(""); }
+            }
             (4, b'v') => {
-                let room = 16_000usize.saturating_sub(self.edit_text.len());
-                self.edit_text.extend(self.clip.chars().take(room));
-                self.edit_status = "Esc saves";
+                let text = self.clip.clone();
+                self.type_over(&text);
                 return;
             }
             (0, b'v') | (3, b'v') => {
@@ -752,7 +909,17 @@ impl Desktop {
         }
     }
 
-    fn dock_x(&self, s: &Screen, i: usize) -> i32 { s.w / 2 - APPS as i32 * (ICON + 12) / 2 + i as i32 * (ICON + 12) + 6 }
+    /// Where the dock starts; magnified icons push their neighbours apart.
+    fn dock_left(&self, s: &Screen) -> i32 { s.w / 2 - self.dock_width() / 2 }
+    /// Apps, a divider, then the Trash.
+    fn dock_width(&self) -> i32 { APPS as i32 * (ICON + 8) + self.mag.iter().sum::<i32>() + 17 + ICON + self.trash_mag + 12 }
+    fn dock_x(&self, s: &Screen, i: usize) -> i32 { self.dock_left(s) + 10 + i as i32 * (ICON + 8) + self.mag[..i.min(APPS)].iter().sum::<i32>() }
+    fn trash_x(&self, s: &Screen) -> i32 { self.dock_x(s, APPS) + 17 }
+    /// Centre of slot `i` when nothing is magnified, so magnification cannot chase itself.
+    fn rest_centre(&self, s: &Screen, i: usize) -> i32 {
+        let width = (APPS as i32 + 1) * (ICON + 8) + 29;
+        s.w / 2 - width / 2 + 10 + i as i32 * (ICON + 8) + ICON / 2 + if i == APPS { 17 } else { 0 }
+    }
 
     fn icon_rect(&self, s: &Screen, i: usize) -> (i32, i32, i32, i32) { (self.dock_x(s, i), s.h - 72, ICON, ICON) }
 
@@ -783,9 +950,21 @@ impl Desktop {
         }
         self.idle_since = ticks();
         if self.born != 0 || self.gate.mode != Mode::Open { return; }
-        // The lock button in the menu bar.
-        if pressed && self.my < 28 && (s.w - 128..s.w - 96).contains(&self.mx) { self.lock(); return; }
+        if pressed && self.about { self.about = false; return; }
+        if pressed && self.click_menu() { return; }
+        // Moving along the bar with a menu open switches menus.
+        if self.menu.is_some() && self.my < BAR_H {
+            if let Some(m) = self.menu_slots(self.focused()).iter().position(|&(x, w)| (x..x + w).contains(&self.mx)) { self.menu = Some(m); }
+        }
         if pressed && self.spotlight.is_some() { self.spotlight = None; return; }
+        if let Some((i, from, press_y)) = self.selecting {
+            if self.down {
+                let (x, y, _, h) = self.bounds(s, i);
+                let at = self.text_at(i, self.mx - x, self.my - y, h);
+                if i == 4 { self.caret = at; } else if self.term_sel.is_some() || (self.my - press_y).abs() > 6 { self.term_sel = Some((from, at)); }
+                self.stale[i] = true;
+            } else { self.selecting = None; }
+        }
         if let Some(i) = self.resize {
             self.wins[i].w = (self.mx - self.wins[i].x).clamp(320, s.w);
             self.wins[i].h = (self.my - self.wins[i].y).clamp(200, s.h - 120);
@@ -797,13 +976,26 @@ impl Desktop {
         if !pressed { return; }
         for i in 0..APPS {
             let x = self.dock_x(s, i);
-            if self.mx >= x && self.mx < x + ICON && self.my >= s.h - 72 {
+            if self.mx >= x && self.mx < x + ICON + self.mag[i] && self.my >= s.h - 76 {
                 self.wins[i].minimized = false;
                 self.open(i);
                 return;
             }
         }
-        if self.my < 28 && self.mx >= s.w - 130 && self.mx < s.w - 60 { self.spotlight = Some(String::new()); return; }
+        if self.mx >= self.trash_x(s) && self.mx < self.trash_x(s) + ICON + self.trash_mag && self.my >= s.h - 76 {
+            let trash = self.trash_dir();
+            self.show_folder(trash);
+            return;
+        }
+        if self.my < BAR_H {
+            
+            let (hour, minute) = clock::now();
+            let when = format!("{}  {hour:02}:{minute:02}", clock::date());
+            let f_width = self.fonts.width(Face::Regular, 13, &when);
+            if (s.w - f_width - 50..s.w - f_width - 22).contains(&self.mx) { self.spotlight = Some(String::new()); }
+            if (s.w - f_width - 82..s.w - f_width - 56).contains(&self.mx) { self.lock(); }
+            return;
+        }
         for k in (0..APPS).rev() {
             let i = self.order[k];
             let (x, y, w, h) = self.bounds(s, i);
@@ -812,11 +1004,11 @@ impl Desktop {
             self.stale[i] = true;
             let (cx, cy) = (self.mx - x, self.my - y);
             if cy < TITLE {
-                // Window controls sit on the right: minimise, zoom, close.
-                match (w - cx - 6).div_euclid(30) {
-                    0 => { self.wins[i].open = false; self.wins[i].minimized = false; }
-                    1 => { self.wins[i].zoomed = !self.wins[i].zoomed; self.wins[i].snap = 0; }
-                    2 => { self.wins[i].open = false; self.wins[i].minimized = true; }
+                // Close, minimise and zoom sit on the left, as on a Mac.
+                match (cx - 9).div_euclid(20) {
+                    0 => { self.wins[i].open = false; self.wins[i].minimized = false; self.wins[i].genie = false; }
+                    1 => { self.wins[i].open = false; self.wins[i].minimized = true; self.wins[i].genie = true; }
+                    2 => { self.wins[i].zoomed = !self.wins[i].zoomed; self.wins[i].snap = 0; }
                     _ if !self.wins[i].zoomed => {
                         // Dragging a snapped window takes it out of its half.
                         if self.wins[i].snap != 0 {
@@ -836,6 +1028,11 @@ impl Desktop {
                     if (24..114).contains(&cx) { self.approve(); }
                     else if (122..212).contains(&cx) { self.proposal = None; push_wrapped(&mut self.ai_log, "Not run.", 62); }
                 }
+            } else if i == 0 || (i == 4 && cy >= 66) {
+                let at = self.text_at(i, cx, cy, h);
+                if i == 4 { self.move_caret(at, self.shift); if !self.shift { self.anchor = Some(at); } }
+                else { self.term_sel = None; }
+                self.selecting = Some((i, at, self.my));
             } else if i == 5 {
                 self.calc.click(cx, cy, w, h);
             } else if i == 7 {
@@ -849,6 +1046,86 @@ impl Desktop {
             }
             return;
         }
+        // Nothing covered the click, so it reached the desktop.
+        if (s.w - 94..s.w - 18).contains(&self.mx) && (BAR_H + 10..BAR_H + 100).contains(&self.my) { self.show_folder(String::new()); }
+    }
+
+    fn show_folder(&mut self, dir: String) {
+        self.files.viewing = None;
+        self.files.go(dir);
+        self.stale[1] = true;
+        self.open(1);
+    }
+
+    /// (x, width) of the logo and each menu title in the bar.
+    fn menu_slots(&mut self, focused: Option<usize>) -> [(i32, i32); 6] {
+        let mut out = [(8, 32); 6];
+        let name = focused.map_or("Finder", |i| TITLES[i]);
+        let mut x = 8 + 32 + 10 + self.fonts.width(Face::Semi, 13, name) + 10;
+        for (n, label) in MENUS.iter().enumerate() {
+            let w = self.fonts.width(Face::Regular, 13, label) + 20;
+            out[n + 1] = (x, w);
+            x += w;
+        }
+        out
+    }
+
+    /// Opens, closes and runs menus. True if the click was used.
+    fn click_menu(&mut self) -> bool {
+        let slots = self.menu_slots(self.focused());
+        if self.my < BAR_H {
+            if let Some(m) = slots.iter().position(|&(x, w)| (x..x + w).contains(&self.mx)) {
+                self.menu = if self.menu == Some(m) { None } else { Some(m) };
+                return true;
+            }
+        }
+        let Some(m) = self.menu.take() else { return false };
+        let (x, _) = slots[m];
+        let row = (self.my - BAR_H - 8).div_euclid(ROW_H);
+        if (x..x + MENU_W).contains(&self.mx) && row >= 0 {
+            if let Some((_, what)) = ITEMS[m].get(row as usize) { self.menu_action(what); }
+        }
+        true
+    }
+
+    fn menu_action(&mut self, what: &str) {
+        let top = self.focused();
+        if let Some(i) = top { self.stale[i] = true; }
+        match what {
+            "about" => self.about = true,
+            "settings" => self.open(7),
+            "files" => self.open(1),
+            "lock" => self.lock(),
+            "logout" => self.logout(),
+            "reboot" | "shutdown" | "help" => { self.open(0); self.run(what); }
+            "newfile" | "newfolder" => {
+                self.open(1);
+                self.stale[1] = true;
+                self.files.viewing = None;
+                self.files.key(if what == "newfile" { b'n' } else { b'f' }, &self.user, self.admin);
+            }
+            "shot" => self.shoot = true,
+            "close" => if let Some(i) = top { self.wins[i].open = false; self.wins[i].minimized = false; self.wins[i].genie = false; },
+            "min" => if let Some(i) = top { self.wins[i].open = false; self.wins[i].minimized = true; self.wins[i].genie = true; },
+            "zoom" => if let Some(i) = top { self.wins[i].zoomed = !self.wins[i].zoomed; self.wins[i].snap = 0; },
+            "left" => if let Some(i) = top { self.snap(i, 0x4B) },
+            "right" => if let Some(i) = top { self.snap(i, 0x4D) },
+            "copy" | "cut" | "paste" => if let Some(i) = top { self.clipboard(i, match what { "copy" => b'c', "cut" => b'x', _ => b'v' }) },
+            "all" => if top == Some(4) { self.anchor = Some(0); self.caret = self.edit_text.chars().count(); },
+            "magnify" => self.magnify = !self.magnify,
+            "contrast" => {
+                self.contrast = !self.contrast;
+                let _ = fs::write(&format!("home/{}/.contrast", self.user), if self.contrast { b"on" } else { b"off" });
+                self.stale = [true; APPS];
+            }
+            "dark" => {
+                self.settings.dark = !self.settings.dark;
+                let _ = fs::write("system/dark", if self.settings.dark { b"1" } else { b"0" });
+                self.stale = [true; APPS];
+            }
+            "search" => self.spotlight = Some(String::new()),
+            _ => {}
+        }
     }
 
     /// Advances animations; true while something is still moving.
@@ -858,18 +1135,22 @@ impl Desktop {
             if now >= self.born + BOOT { self.born = 0; }
             return true;
         }
+        let dt = now.saturating_sub(self.last_step).clamp(1, 5) as i32;
+        self.last_step = now;
+        if self.fade.is_some() {
+            if now >= self.faded_at + FADE { self.fade = None; self.dirty = true; } else { moving = true; }
+        }
         // Lock after five minutes without input.
         if self.gate.mode == Mode::Open && now > self.idle_since + 5 * 60 * 100 { self.lock(); }
         for i in 0..APPS {
             let to = self.bounds(s, i);
             let direct = !motion || self.drag.is_some_and(|d| d.0 == i) || self.resize == Some(i);
-            let icon = self.dock_x(s, i) + ICON / 2;
-            let dist = (self.mx - icon).abs();
-            let grow = if self.my > s.h - 90 { (30 - dist * 30 / 110).max(0) } else { 0 };
+            let dist = (self.mx - self.rest_centre(s, i)).abs();
+            let grow = if self.my > s.h - 84 { (28 - dist * 28 / 150).max(0) } else { 0 };
             let m = if motion { approach(self.mag[i], grow) } else { grow };
             moving |= m != self.mag[i];
             self.mag[i] = m;
-            moving |= now < self.bounce[i] + 45;
+            moving |= now < self.bounce[i] + 70;
             let w = &mut self.wins[i];
             let v = w.vis;
             let next = if direct { to } else { (approach(v.0, to.0), approach(v.1, to.1), approach(v.2, to.2), approach(v.3, to.3)) };
@@ -877,14 +1158,20 @@ impl Desktop {
             w.vis = next;
             let target = if w.open { STEPS } else { 0 };
             if w.shown != target {
-                w.shown = if motion { w.shown + (target - w.shown).signum() } else { target };
+                let rate = if w.genie { 1 } else if w.open { 2 } else { 3 };
+                w.shown = if motion { w.shown + (target - w.shown).clamp(-dt * rate, dt * rate) } else { target };
                 moving = true;
             }
         }
+        let dist = (self.mx - self.rest_centre(s, APPS)).abs();
+        let grow = if self.my > s.h - 84 { (28 - dist * 28 / 150).max(0) } else { 0 };
+        let m = if motion { approach(self.trash_mag, grow) } else { grow };
+        moving |= m != self.trash_mag;
+        self.trash_mag = m;
         if self.focused() == Some(6) && self.spotlight.is_none() && self.wins[6].shown == STEPS && self.snake.step(now) { self.stale[6] = true; moving = true; }
         if now % 100 < 2 { self.stale[2] = true; self.stale[7] = true; }
         let spot = if self.spotlight.is_some() { STEPS } else { 0 };
-        if self.spot_t != spot { self.spot_t = if motion { self.spot_t + (spot - self.spot_t).signum() * 2 } else { spot }; moving = true; }
+        if self.spot_t != spot { self.spot_t = if motion { self.spot_t + (spot - self.spot_t).clamp(-dt * 4, dt * 4) } else { spot }; moving = true; }
         let slide = if now < self.toast.1 { 300 } else { 0 };
         if self.toast.2 != slide { self.toast.2 = if motion { approach(self.toast.2, slide) } else { slide }; moving = true; }
         moving
@@ -893,13 +1180,13 @@ impl Desktop {
     fn splash(&mut self, s: &mut Screen) {
         let t = (ticks() - self.born) as i32;
         let c = &mut s.back;
-        c.rect(0, 0, c.w, c.h, 0x101211);
+        c.rect(0, 0, c.w, c.h, 0x000000);
         let (cx, cy) = (c.w / 2, c.h / 2 - 40);
         c.image(ART[3], cx - 48, cy - 48, 96);
         let w = self.fonts.width(Face::Semi, 20, "NovaOS");
         c.text(&mut self.fonts, Face::Semi, 20, cx - w / 2, cy + 56, "NovaOS", 0xecebe6);
         c.round(cx - 90, cy + 108, 180, 4, 2, 0x2c302f, 255);
-        c.round(cx - 90, cy + 108, (t * 180 / BOOT as i32).clamp(4, 180), 4, 2, 0x5cc7b6, 255);
+        c.round(cx - 90, cy + 108, (t * 180 / BOOT as i32).clamp(4, 180), 4, 2, 0xf2f2f4, 255);
     }
 
     fn theme(&self) -> &'static Theme { if self.contrast { &CONTRAST } else if self.settings.dark { &DARK } else { &LIGHT } }
@@ -912,13 +1199,17 @@ impl Desktop {
         self.content(&mut c, i, t);
         c.rect(0, 0, w, TITLE, t.surface);
         c.rect(0, TITLE - 1, w, 1, t.line);
-        c.image(ART[i], 12, 8, 20);
-        c.text(&mut self.fonts, Face::Semi, 13, 38, 9, TITLES[i], if focused { t.text } else { t.muted });
-        let ink = if focused { t.text } else { t.muted };
-        c.rect(w - 81, 18, 10, 1, ink);
-        for (x, y, rw, rh) in [(w - 51, 13, 11, 1), (w - 51, 23, 11, 1), (w - 51, 13, 1, 11), (w - 41, 13, 1, 11)] { c.rect(x, y, rw, rh, ink); }
-        let cross = self.fonts.width(Face::Regular, 18, "\u{d7}");
-        c.text(&mut self.fonts, Face::Regular, 18, w - 15 - cross, 5, "\u{d7}", ink);
+        let tw = self.fonts.width(Face::Semi, 13, TITLES[i]);
+        c.text(&mut self.fonts, Face::Semi, 13, (w - tw) / 2, 9, TITLES[i], if focused { t.text } else { t.muted });
+        let hover = focused && self.lights;
+        for (n, (color, glyph)) in [(0xff5f57u32, "\u{d7}"), (0xfebc2e, "\u{2212}"), (0x28c840, "+")].iter().enumerate() {
+            let x = 13 + n as i32 * 20;
+            c.round(x, 12, 12, 12, 6, if focused { *color } else { t.line }, 255);
+            if hover {
+                let gw = self.fonts.width(Face::Semi, 13, glyph);
+                c.text(&mut self.fonts, Face::Semi, 13, x + 6 - gw / 2, 9, glyph, 0x4a1d10);
+            }
+        }
         c
     }
 
@@ -931,6 +1222,8 @@ impl Desktop {
                 let rows = ((h - TITLE - 40) / 19).max(1) as usize;
                 for (n, line) in self.term[self.term.len().saturating_sub(rows)..].iter().enumerate() {
                     let color = if line.starts_with('$') { 0x8ee6d8 } else { 0xd6d8d2 };
+                    let at = self.term.len().saturating_sub(rows) + n;
+                    if self.term_sel.is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&at)) { c.rect(8, TITLE + 7 + n as i32 * 19, w - 16, 19, 0x274a73); }
                     c.text(f, Face::Mono, 13, 14, TITLE + 8 + n as i32 * 19, line, color);
                 }
                 let n = c.text(f, Face::Mono, 13, 14, h - 26, "$ ", 0x5cc7b6);
@@ -995,15 +1288,29 @@ impl Desktop {
                 c.rect(0, TITLE, 44, h - TITLE, t.side);
                 let title = if self.edit_name.is_empty() { "No file open".to_string() } else { format!("{}  \u{b7}  {}", self.edit_name, self.edit_status) };
                 c.text(f, Face::Regular, 11, 56, TITLE + 8, &title, t.muted);
-                let mut lines = Vec::new();
-                push_wrapped(&mut lines, &self.edit_text, ((w - 72) / 8).max(8) as usize);
+                let advance = f.width(Face::Mono, 13, "mmmmmmmmmm") / 10;
+                let width = ((w - 72) / advance.max(1)).max(8) as usize;
+                self.column = (advance, width);
+                let lines = layout(&self.edit_text, width);
                 let rows = ((h - 72) / 19).max(1) as usize;
-                let first = lines.len().saturating_sub(rows);
-                for (n, l) in lines[first..].iter().enumerate() {
-                    let y = 66 + n as i32 * 19;
-                    c.text(f, Face::Mono, 11, 14, y + 2, &format!("{:>2}", first + n + 1), t.muted);
-                    let lw = c.text(f, Face::Mono, 13, 56, y, l, t.text);
-                    if first + n + 1 == lines.len() { c.rect(57 + lw, y + 3, 2, 14, t.accent); }
+                let row = line_of(&lines, self.caret);
+                // Scroll just far enough to keep the caret in view.
+                self.edit_top = self.edit_top.min(row).max((row + 1).saturating_sub(rows));
+                let picked = self.anchor.filter(|&a| a != self.caret).map(|a| (a.min(self.caret), a.max(self.caret)));
+                for (n, &(start, len)) in lines.iter().enumerate().skip(self.edit_top).take(rows) {
+                    let y = 66 + (n - self.edit_top) as i32 * 19;
+                    let l = &self.edit_text[byte_at(&self.edit_text, start)..byte_at(&self.edit_text, start + len)];
+                    let upto = |f: &mut Fonts, at: usize| f.width(Face::Mono, 13, &l[..byte_at(l, at - start)]);
+                    if let Some((from, to)) = picked {
+                        if from <= start + len && to > start {
+                            let (x0, x1) = (upto(f, from.max(start)), upto(f, to.min(start + len)));
+                            let tail = if to > start + len { 6 } else { 0 };
+                            c.rect(56 + x0, y, x1 - x0 + tail, 19, mix(t.surface, t.accent, 80));
+                        }
+                    }
+                    c.text(f, Face::Mono, 11, 14, y + 2, &format!("{:>2}", n + 1), t.muted);
+                    c.text(f, Face::Mono, 13, 56, y, l, t.text);
+                    if n == row { let x = upto(f, self.caret.min(start + len)); c.rect(56 + x, y + 2, 2, 15, t.accent); }
                 }
             }
             5 => self.calc.draw(c, f, t),
@@ -1022,14 +1329,34 @@ impl Desktop {
             let time = format!("{hour:02}:{minute:02}");
             let tw = self.fonts.width(Face::Semi, 34, &time);
             s.back.text(&mut self.fonts, Face::Semi, 34, (s.w - tw) / 2, 40, &time, 0xffffff);
+            // Kept so that signing in can cross-fade from it.
+            self.locked_view = Some(Canvas { w: s.back.w, h: s.back.h, px: s.back.px.clone() });
+            self.unfaded = true;
             self.cursor(s, self.mx, self.my);
             return;
         }
+        if self.unfaded && self.settings.motion {
+            self.fade = self.locked_view.take();
+            self.faded_at = ticks();
+            self.unfaded = false;
+        }
         let focused = self.focused();
+        let over = self.menu.is_none() && focused.is_some_and(|i| {
+            let (x, y, ..) = self.bounds(s, i);
+            (x + 8..x + 68).contains(&self.mx) && (y + 6..y + 30).contains(&self.my)
+        });
+        if over != self.lights {
+            self.lights = over;
+            if let Some(i) = focused { self.stale[i] = true; }
+        }
         if focused != self.last_focus {
             for i in [focused, self.last_focus].into_iter().flatten() { self.stale[i] = true; }
             self.last_focus = focused;
         }
+        s.back.image(DISK, s.w - 86, BAR_H + 14, 60);
+        let lw = self.fonts.width(Face::Semi, 13, "Nova Disk");
+        s.back.round(s.w - 56 - lw / 2 - 6, BAR_H + 76, lw + 12, 20, 5, 0x000000, 90);
+        s.back.text(&mut self.fonts, Face::Semi, 13, s.w - 56 - lw / 2, BAR_H + 77, "Nova Disk", 0xffffff);
         for k in 0..APPS {
             let i = self.order[k];
             let shown = self.wins[i].shown;
@@ -1045,20 +1372,27 @@ impl Desktop {
             let Some(surface) = &self.cache[i] else { continue };
             if shown == STEPS {
                 s.back.shadow(x, y, w, h, if focused == Some(i) { 28 } else { 14 }, if focused == Some(i) { 120 } else { 80 });
-                s.back.blit(surface, (x, y, w, h), 10, 255);
+                s.back.blit(surface, (x, y, w, h), 12, 255);
+                continue;
+            }
+            if self.wins[i].genie {
+                // Smoothstep, so the pour starts and lands gently.
+                let m = (STEPS - shown) * 256 / STEPS;
+                let m = m * m / 256 * (768 - 2 * m) / 256;
+                let slot = self.icon_rect(s, i);
+                s.back.genie(surface, (x, y, w, h), slot, m);
                 continue;
             }
             let p = ease(shown);
-            let from = (x, y, w, h);
-            // Minimised windows and first opens fly to or from the dock; closed ones shrink in place.
-            let to = if self.wins[i].minimized || self.wins[i].open {
+            // Windows grow out of their dock icon and fade away where they are.
+            let to = if self.wins[i].open {
                 let d = self.icon_rect(s, i);
-                (lerp(d.0, from.0, p), lerp(d.1, from.1, p), lerp(d.2, from.2, p), lerp(d.3, from.3, p))
+                (lerp(d.0, x, p), lerp(d.1, y, p), lerp(d.2, w, p), lerp(d.3, h, p))
             } else {
-                let (nw, nh) = (lerp(w * 9 / 10, w, p), lerp(h * 9 / 10, h, p));
+                let (nw, nh) = (lerp(w * 92 / 100, w, p), lerp(h * 92 / 100, h, p));
                 (x + (w - nw) / 2, y + (h - nh) / 2, nw, nh)
             };
-            s.back.blit(surface, to, 10, (p.clamp(0, 256) * 255 / 256) as u32);
+            s.back.blit(surface, to, 12, (p.clamp(0, 256) * 255 / 256) as u32);
         }
         // Frosted panel: blurred wallpaper under a tint.
         let (dark, contrast) = (self.settings.dark || self.contrast, self.contrast);
@@ -1073,39 +1407,56 @@ impl Desktop {
             c.blit(&patch, (x, y, w, h), r, 255);
         };
         let (sw, sh) = (s.w, s.h);
-        frosted(&mut s.back, &self.frost, 0, 0, sw, 28, 0);
+        frosted(&mut s.back, &self.frost, 0, 0, sw, BAR_H, 0);
+        let slots = self.menu_slots(focused);
+        if let Some(m) = self.menu { let (x, w) = slots[m]; s.back.round(x, 3, w, BAR_H - 6, 6, t.accent, 255); }
         let f = &mut self.fonts;
-        s.back.icon(3, false, 12, 6, t.accent);
-        s.back.text(f, Face::Semi, 13, 36, 5, focused.map_or("NovaOS", |i| TITLES[i]), t.text);
-        s.back.icon(SEARCH, false, sw - 84, 6, t.text);
-        // Padlock.
-        s.back.round(sw - 116, 7, 8, 9, 4, t.text, 255);
-        s.back.round(sw - 114, 9, 4, 7, 2, t.line, 255);
-        s.back.round(sw - 118, 13, 12, 9, 2, t.text, 255);
+        // The Nova mark: a ring with a bright core.
+        let ink = if self.menu == Some(0) { t.on_accent } else { t.text };
+        s.back.round(slots[0].0 + 9, 7, 14, 14, 7, ink, 255);
+        s.back.round(slots[0].0 + 12, 10, 8, 8, 4, if self.menu == Some(0) { t.accent } else { t.raised }, 255);
+        s.back.round(slots[0].0 + 14, 12, 4, 4, 2, ink, 255);
+        let name = focused.map_or("Finder", |i| TITLES[i]);
+        s.back.text(f, Face::Semi, 13, slots[0].0 + slots[0].1 + 10, 5, name, t.text);
+        for (n, label) in MENUS.iter().enumerate() {
+            let (x, _) = slots[n + 1];
+            s.back.text(f, Face::Regular, 13, x + 10, 5, label, if self.menu == Some(n + 1) { t.on_accent } else { t.text });
+        }
         let (hour, minute) = clock::now();
-        s.back.text(f, Face::Semi, 13, sw - 52, 5, &format!("{hour:02}:{minute:02}"), t.text);
+        let when = format!("{}  {hour:02}:{minute:02}", clock::date());
+        let ww = f.width(Face::Regular, 13, &when);
+        s.back.text(f, Face::Regular, 13, sw - 14 - ww, 5, &when, t.text);
+        s.back.icon(SEARCH, false, sw - ww - 44, 6, t.text);
+        // Padlock.
+        let px = sw - ww - 74;
+        s.back.round(px + 2, 7, 8, 9, 4, t.text, 255);
+        s.back.round(px + 4, 9, 4, 7, 2, t.line, 255);
+        s.back.round(px, 13, 12, 9, 2, t.text, 255);
         // Dock
-        let tray = APPS as i32 * (ICON + 12) + 12;
-        s.back.shadow(sw / 2 - tray / 2, sh - 76, tray, 68, 16, 70);
-        frosted(&mut s.back, &self.frost, sw / 2 - tray / 2, sh - 76, tray, 68, 18);
+        let (left, tray) = (self.dock_left(s), self.dock_width());
+        s.back.shadow(left, sh - 78, tray, 70, 18, 80);
+        frosted(&mut s.back, &self.frost, left, sh - 78, tray, 70, 20);
         let mut label = None;
         for i in 0..APPS {
             let x = self.dock_x(s, i);
-            let grow = self.mag[i] / 3;
             // A newly opened app hops twice in the dock.
             let age = ticks().saturating_sub(self.bounce[i]) as i32;
-            let hop = if self.bounce[i] != 0 && age < 44 && self.settings.motion { let p = age % 22; p * (22 - p) / 12 } else { 0 };
-            let size = ICON + grow;
-            let (ix, iy) = (x - grow / 2, sh - 16 - size - hop);
-            s.back.image(ART[i], ix, iy, size);
-            if self.wins[i].open || self.wins[i].minimized { s.back.round(x + ICON / 2 - 2, sh - 13, 4, 4, 2, t.text, 255); }
-            if self.my > sh - 78 && self.mx >= x - 6 && self.mx < x + ICON + 6 { label = Some((i, x + ICON / 2, iy)); }
+            let hop = if self.bounce[i] != 0 && age < 66 && self.settings.motion { let p = age % 33; p * (33 - p) * (if age < 33 { 24 } else { 13 }) / 272 } else { 0 };
+            let size = ICON + self.mag[i];
+            let iy = sh - 17 - size - hop;
+            s.back.image(ART[i], x, iy, size);
+            if self.wins[i].open || self.wins[i].minimized { s.back.round(x + size / 2 - 2, sh - 14, 4, 4, 2, t.text, 255); }
+            if self.my > sh - 78 && self.mx >= x - 4 && self.mx < x + size + 4 { label = Some((TITLES[i], x + size / 2, iy)); }
         }
-        if let Some((i, cx, top)) = label {
+        let (tx, size) = (self.trash_x(s), ICON + self.trash_mag);
+        s.back.rect(tx - 13, sh - 66, 1, 46, t.muted);
+        s.back.image(TRASH, tx, sh - 17 - size, size);
+        if self.my > sh - 78 && self.mx >= tx - 4 && self.mx < tx + size + 4 { label = Some(("Trash", tx + size / 2, sh - 17 - size)); }
+        if let Some((name, cx, top)) = label {
             let f = &mut self.fonts;
-            let lw = f.width(Face::Regular, 13, TITLES[i]) + 20;
+            let lw = f.width(Face::Regular, 13, name) + 20;
             s.back.round(cx - lw / 2, top - 38, lw, 26, 7, t.raised, 255);
-            s.back.text(f, Face::Regular, 13, cx - lw / 2 + 10, top - 34, TITLES[i], t.text);
+            s.back.text(f, Face::Regular, 13, cx - lw / 2 + 10, top - 34, name, t.text);
         }
         let found = if self.spot_t > 0 { self.find(self.spotlight.as_deref().unwrap_or("")) } else { Vec::new() };
         let f = &mut self.fonts;
@@ -1142,6 +1493,38 @@ impl Desktop {
                 s.back.text(f, Face::Regular, 13, x + 46, row + 7, path, ink);
             }
         }
+        if let Some(m) = self.menu {
+            let (x, _) = slots[m];
+            let h = ITEMS[m].len() as i32 * ROW_H + 12;
+            s.back.shadow(x, BAR_H + 2, MENU_W, h, 24, 110);
+            s.back.round(x, BAR_H + 2, MENU_W, h, 10, t.raised, 250);
+            for (n, (label, _)) in ITEMS[m].iter().enumerate() {
+                let y = BAR_H + 8 + n as i32 * ROW_H;
+                let on = (x..x + MENU_W).contains(&self.mx) && (y..y + ROW_H).contains(&self.my);
+                if on { s.back.round(x + 6, y, MENU_W - 12, ROW_H, 6, t.accent, 255); }
+                s.back.text(&mut self.fonts, Face::Regular, 13, x + 16, y + 4, label, if on { t.on_accent } else { t.text });
+            }
+        }
+        if self.about {
+            let (w, h) = (300, 250);
+            let (x, y) = ((sw - w) / 2, (sh - h) / 2);
+            s.back.shadow(x, y, w, h, 32, 130);
+            s.back.round(x, y, w, h, 14, t.raised, 255);
+            s.back.image(ART[3], x + w / 2 - 36, y + 22, 72);
+            let (_, total, ..) = mem::stats();
+            let lines = [(Face::Semi, 20, "NovaOS 0.11".to_string()), (Face::Regular, 13, "x86_64, own Rust kernel".to_string()),
+                (Face::Regular, 13, format!("Memory for programs: {} MB", total / 1024 / 1024)),
+                (Face::Regular, 13, format!("Storage: {} MB{}", fs::capacity() / 1024 / 1024, if fs::encrypted() { ", encrypted" } else { "" }))];
+            for (n, (face, size, text)) in lines.iter().enumerate() {
+                let tw = self.fonts.width(*face, *size, text);
+                s.back.text(&mut self.fonts, *face, *size, x + (w - tw) / 2, y + 108 + n as i32 * 28 + if n > 0 { 4 } else { 0 }, text, if n == 0 { t.text } else { t.muted });
+            }
+        }
+        if let Some(old) = &self.fade {
+            let left = (self.faded_at + FADE).saturating_sub(ticks()) as u32;
+            s.back.blit(old, (0, 0, s.w, s.h), 0, (left * 255 / FADE as u32).min(254));
+        }
+        if self.gate.mode == Mode::Open { self.unfaded = false; }
         if core::mem::take(&mut self.shoot) { self.save_shot(&s.back); }
         if self.magnify { self.zoom(s); } else { self.cursor(s, self.mx, self.my); }
     }

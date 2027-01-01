@@ -1,6 +1,12 @@
 //! ATA PIO driver for the two disks on the primary channel.
 use crate::io::*;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+/// Set only once the system disk is known to be blank or NovaOS's own, so a
+/// disk holding Windows or anything else is never written to.
+static SYSTEM_WRITABLE: AtomicBool = AtomicBool::new(false);
+pub fn allow_writes() { SYSTEM_WRITABLE.store(true, Ordering::SeqCst) }
+pub fn writable() -> bool { SYSTEM_WRITABLE.load(Ordering::SeqCst) }
 
 /// 0 = system disk, 1 = backup disk.
 static DRIVE: AtomicU8 = AtomicU8::new(0);
@@ -49,6 +55,7 @@ pub fn read(lba: u32, buf: &mut [u8; 512]) -> Result<(), &'static str> {
 
 /// Queues one sector. Call `flush` before relying on it being on the platter.
 pub fn write(lba: u32, buf: &[u8; 512]) -> Result<(), &'static str> {
+    if DRIVE.load(Ordering::SeqCst) == 0 && !writable() { return Err("this disk holds other data, so NovaOS will not write to it"); }
     command(lba, 0x30)?;
     for c in buf.chunks_exact(2) { unsafe { outw(0x1F0, u16::from_le_bytes([c[0], c[1]])) } }
     wait(false)

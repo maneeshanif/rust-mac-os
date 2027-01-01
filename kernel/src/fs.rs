@@ -318,10 +318,23 @@ pub fn format_if_blank() {
     if !FS.with(|f| f.mounted) && (0..128).chain([second()]).all(|at| blank(at, &mut s)) { let _ = format(); }
 }
 
+/// True if the system disk is NovaOS's own or completely blank.
+fn ours_or_blank() -> bool {
+    let mut first = [0; 512];
+    if disk::read(0, &mut first).is_err() { return false; }
+    if [&MAGIC[..], b"NOVAFS02", b"NOVAFS01"].iter().any(|&m| &first[..8] == m) { return true; }
+    // A partition table or boot sector here means the disk belongs to someone else.
+    if first.iter().any(|&b| b != 0) { return false; }
+    if !copies().is_empty() { return true; }
+    let mut s = [0; 512];
+    (1..128).chain([second()]).all(|at| disk::read(at, &mut s).is_ok() && s.iter().all(|&b| b == 0))
+}
+
 pub fn mount() -> bool {
     // A disk with room for two large copies gets the large layout.
     let room = disk::sectors() as usize >= 2 * (1 + BIG / 512);
     CAPACITY.with(|c| *c = if room { BIG } else { SMALL });
+    if ours_or_blank() { disk::allow_writes(); }
     for (at, h) in copies() {
         if h[28] == 1 && &h[..8] == MAGIC {
             LOCKED.with(|l| *l = true);
