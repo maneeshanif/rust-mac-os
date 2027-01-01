@@ -1,0 +1,17 @@
+[package]
+name = "nova-kernel"
+version = "0.3.0"
+edition = "2021"
+
+[dependencies]
+font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
+serde_json = { version = "1.0.158", default-features = false, features = ["alloc"] }
+smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dhcpv4"] }
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[workspace]

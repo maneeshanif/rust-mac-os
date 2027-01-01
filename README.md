@@ -1,0 +1,61 @@
+# NovaOS 0.3
+
+A Mac-style, AI-native operating system in Rust, with original artwork.
+
+| Folder | What it is |
+|---|---|
+| `kernel/` | Bootable x86_64 kernel with its own graphical desktop |
+| `llm/` | One AI client for any provider |
+| `bridge/` | Connects the booted OS to that AI client |
+| `desktop/` | Richer desktop app that runs on Windows/Mac/Linux (AI workers, MCP) |
+
+## Boot it (Windows)
+Double-click `setup-windows.cmd` (installs QEMU the first time, then boots).
+Later use `run-windows.cmd`. Click the window to capture the mouse; Ctrl+Alt+G releases it.
+
+## AI, option A: directly from the OS (local model, no Rust needed)
+Start Ollama on your PC, then in the NovaOS Terminal:
+
+    ai url http://10.0.2.2:11434/v1
+    ai model <a model you have pulled>
+    ask make me a folder called projects
+
+`10.0.2.2` is your PC as seen from the VM. Any OpenAI-compatible server on plain
+HTTP works. If the model proposes a command, type `y` in the AI window to allow it.
+
+## AI, option B: hosted providers (HTTPS) through the bridge
+Needs Rust (https://rustup.rs, with the Visual Studio C++ build tools). Run `ai off`
+in the OS, then in PowerShell here:
+
+    $env:NOVA_PROVIDER="openai"          # or anthropic
+    $env:NOVA_BASE_URL="<server url>"    # omit for the vendor's own address
+    $env:NOVA_API_KEY="<key>"
+    $env:NOVA_MODEL="<model>"
+    cargo run -p bridge
+
+The desktop app (`cargo run --release -p nova-os`) reads the same variables.
+
+## Kernel features
+- Memory: frame allocator, heap, paging, separate address space per process
+- Ring 3 processes with system calls; a faulty one is killed, the OS keeps running
+  (`run hello|count|spin|crash`, `ps`, `kill <pid>`)
+- Preemptive scheduler with per-process CPU time
+- Network: Intel e1000 driver, DHCP, TCP/IP, HTTP client (`net`)
+- File system with folders, saved to an ATA disk (`format yes` once)
+- Desktop: Terminal, Files, Activity, AI, Editor; draggable and resizable windows
+- Clock (`tz 5` for Karachi), PCI list (`lspci`)
+
+Firmware (BIOS/UEFI) belongs to the machine; NovaOS boots through it using GRUB.
+
+## Not in the kernel yet
+Multi-core, USB, Wi-Fi, HTTPS, sound, GPU drivers, user accounts, loading programs
+from disk, a web browser. MCP exists only in the desktop app.
+The four programs are built into the kernel image.
+
+## Warning
+Use a virtual machine. `format yes` overwrites the first ATA disk.
+
+## Rebuild the ISO (Linux or WSL)
+    sudo apt install grub-pc-bin grub-efi-amd64-bin xorriso mtools
+    rustup component add rust-src
+    ./build-iso.sh

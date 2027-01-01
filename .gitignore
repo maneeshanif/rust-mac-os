@@ -1,0 +1,7 @@
+/target
+/kernel/target
+/build
+nova-disk.img
+*.zip
+*.iso
+*.img
