@@ -2,12 +2,33 @@
 //! It never writes to a disk that does not already carry its magic, unless formatted.
 use crate::{disk, io::Lock};
 use alloc::{collections::BTreeMap, string::{String, ToString}, vec::Vec};
+use chacha20poly1305::{aead::{AeadInPlace, KeyInit}, Tag, XChaCha20Poly1305, XNonce};
+use sha2::{Digest, Sha256};
 
-const MAGIC: &[u8; 8] = b"NOVAFS02";
-const LIMIT: usize = 1024 * 1024;
+const MAGIC: &[u8; 8] = b"NOVAFS03";
+const BIG: usize = 8 * 1024 * 1024;
+const SMALL: usize = 1024 * 1024;
+/// Where 0.4 to 0.7 kept the second copy.
+const LEGACY: u32 = 1 + (SMALL / 512) as u32;
+const ROUNDS: u32 = 60_000;
 
 struct Fs { files: BTreeMap<String, Vec<u8>>, dirty: bool, mounted: bool }
 static FS: Lock<Fs> = Lock::new(Fs { files: BTreeMap::new(), dirty: false, mounted: false });
+/// Sequence number and start sector of the newest copy.
+static CURRENT: Lock<(u64, u32)> = Lock::new((0, u32::MAX));
+/// Disk encryption key and its salt; None while the disk is not encrypted (or still locked).
+static KEY: Lock<Option<([u8; 32], [u8; 16])>> = Lock::new(None);
+static LOCKED: Lock<bool> = Lock::new(false);
+static CAPACITY: Lock<usize> = Lock::new(SMALL);
+
+pub fn capacity() -> usize { CAPACITY.with(|c| *c) }
+pub fn encrypted() -> bool { KEY.with(|k| k.is_some()) }
+/// True while an encrypted disk is waiting for its password.
+pub fn locked() -> bool { LOCKED.with(|l| *l) }
+
+/// The disk holds two copies. A save overwrites only the older one and writes its
+/// header last, so losing power during a save leaves the previous copy usable.
+fn second() -> u32 { 1 + (capacity() / 512) as u32 }
 
 fn take<'a>(d: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     if d.len() < n { return None; }
@@ -15,12 +36,6 @@ fn take<'a>(d: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     *d = b;
     Some(a)
 }
-
-/// The disk holds two copies. A save overwrites only the older one and writes its
-/// header last, so losing power during a save leaves the previous copy usable.
-const SLOT: u32 = 1 + (LIMIT / 512) as u32;
-static SEQ: Lock<u64> = Lock::new(0);
-
 fn checksum(data: &[u8]) -> u64 { data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) }
 
 fn parse(mut d: &[u8]) -> Option<BTreeMap<String, Vec<u8>>> {
@@ -34,58 +49,166 @@ fn parse(mut d: &[u8]) -> Option<BTreeMap<String, Vec<u8>>> {
     Some(files)
 }
 
-/// Reads one slot: its sequence number and files, or None if missing or damaged.
-fn slot(at: u32) -> Option<(u64, BTreeMap<String, Vec<u8>>)> {
+/// Header: magic 0..8, length 8..12, sequence 12..20, checksum 20..28,
+/// encrypted flag 28, salt 29..45, nonce 45..69. Bytes 0..45 are authenticated.
+fn header(at: u32) -> Option<[u8; 512]> {
     let mut s = [0; 512];
     disk::read(at, &mut s).ok()?;
-    // NOVAFS01 is the old single-copy layout (first slot only, no checksum).
-    let old = &s[..8] == b"NOVAFS01" && at == 0;
-    if &s[..8] != MAGIC && !old { return None; }
-    let len = u32::from_le_bytes(s[8..12].try_into().ok()?) as usize;
-    if len > LIMIT { return None; }
-    let seq = if old { 0 } else { u64::from_le_bytes(s[12..20].try_into().ok()?) };
-    let sum = u64::from_le_bytes(s[20..28].try_into().ok()?);
+    let known = &s[..8] == MAGIC || &s[..8] == b"NOVAFS02" || (&s[..8] == b"NOVAFS01" && at == 0);
+    known.then_some(s)
+}
+fn sequence(h: &[u8; 512]) -> u64 {
+    if &h[..8] == b"NOVAFS01" { 0 } else { u64::from_le_bytes(h[12..20].try_into().unwrap()) }
+}
+
+/// Start sectors of every copy on the disk, newest first.
+fn copies() -> Vec<(u32, [u8; 512])> {
+    let mut found: Vec<(u32, [u8; 512])> = [0, second()].iter().filter_map(|&at| header(at).map(|h| (at, h))).collect();
+    // Once a current-format copy exists, never look inside the old location: it is
+    // then ordinary file data, which could be made to look like a header.
+    if second() != LEGACY && !found.iter().any(|(_, h)| &h[..8] == MAGIC) {
+        if let Some(h) = header(LEGACY) { found.push((LEGACY, h)); }
+    }
+    found.sort_by_key(|(_, h)| core::cmp::Reverse(sequence(h)));
+    found
+}
+
+/// Reads and checks one copy's bytes, still encrypted if it is.
+fn body(at: u32, h: &[u8; 512]) -> Option<Vec<u8>> {
+    let len = u32::from_le_bytes(h[8..12].try_into().ok()?) as usize;
+    if len > capacity() + 16 { return None; }
     let mut data = Vec::with_capacity(len + 512);
+    let mut s = [0; 512];
     for i in 0..len.div_ceil(512) {
         disk::read(at + 1 + i as u32, &mut s).ok()?;
         data.extend_from_slice(&s);
     }
     data.truncate(len);
-    if !old && checksum(&data) != sum { return None; }
-    Some((seq, parse(&data)?))
+    if &h[..8] != b"NOVAFS01" && checksum(&data) != u64::from_le_bytes(h[20..28].try_into().ok()?) { return None; }
+    Some(data)
 }
 
-fn load() -> Option<BTreeMap<String, Vec<u8>>> {
-    let best = [slot(0), slot(SLOT)].into_iter().flatten().max_by_key(|s| s.0)?;
-    SEQ.with(|q| *q = best.0);
-    Some(best.1)
+fn derive(password: &str, salt: &[u8]) -> [u8; 32] {
+    let mut key = [0; 32];
+    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, ROUNDS, &mut key);
+    key
+}
+/// Unique bytes without a hardware random source: the cycle counter plus the data itself,
+/// so a repeated value can only ever go with identical data.
+fn unique(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(unsafe { core::arch::x86_64::_rdtsc() }.to_le_bytes());
+    for p in parts { h.update(p); }
+    h.finalize().into()
 }
 
 fn store(files: &BTreeMap<String, Vec<u8>>) -> Result<(), &'static str> {
-    let mut data = Vec::new();
+    let size: usize = files.iter().map(|(n, b)| n.len() + b.len() + 6).sum();
+    if size > capacity() { return Err("file system full"); }
+    let mut data = Vec::with_capacity(size + 16);
     for (name, body) in files {
         data.extend_from_slice(&(name.len() as u16).to_le_bytes());
         data.extend_from_slice(name.as_bytes());
         data.extend_from_slice(&(body.len() as u32).to_le_bytes());
         data.extend_from_slice(body);
     }
-    if data.len() > LIMIT { return Err("file system full"); }
-    let seq = SEQ.with(|q| *q) + 1;
-    // Odd saves go to the second slot, so an old-layout copy survives the first save.
-    let at = if seq % 2 == 1 { SLOT } else { 0 };
+    let (old_seq, old_at) = CURRENT.with(|c| *c);
+    let seq = old_seq + 1;
+    let at = if old_at == second() { 0 } else { second() };
+    let mut head = [0; 512];
+    head[..8].copy_from_slice(MAGIC);
+    head[12..20].copy_from_slice(&seq.to_le_bytes());
+    if let Some((key, salt)) = KEY.with(|k| *k) {
+        let nonce = unique(&[&seq.to_le_bytes(), &data]);
+        head[8..12].copy_from_slice(&((data.len() + 16) as u32).to_le_bytes());
+        head[28] = 1;
+        head[29..45].copy_from_slice(&salt);
+        head[45..69].copy_from_slice(&nonce[..24]);
+        let cipher = XChaCha20Poly1305::new(&key.into());
+        let aad: Vec<u8> = head[..20].iter().chain(&head[28..45]).copied().collect();
+        let tag = cipher.encrypt_in_place_detached(XNonce::from_slice(&nonce[..24]), &aad, &mut data).map_err(|_| "encryption failed")?;
+        data.extend_from_slice(&tag);
+    } else {
+        head[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    }
+    head[20..28].copy_from_slice(&checksum(&data).to_le_bytes());
     for (i, chunk) in data.chunks(512).enumerate() {
         let mut s = [0; 512];
         s[..chunk.len()].copy_from_slice(chunk);
         disk::write(at + 1 + i as u32, &s)?;
     }
-    let mut head = [0; 512];
-    head[..8].copy_from_slice(MAGIC);
-    head[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
-    head[12..20].copy_from_slice(&seq.to_le_bytes());
-    head[20..28].copy_from_slice(&checksum(&data).to_le_bytes());
+    disk::flush()?;
     disk::write(at, &head)?;
-    SEQ.with(|q| *q = seq);
+    disk::flush()?;
+    CURRENT.with(|c| *c = (seq, at));
     Ok(())
+}
+
+/// Zeroes every non-empty sector in a range, so no earlier copy stays readable.
+fn scrub(from: u32, to: u32) {
+    let (mut s, zero) = ([0; 512], [0; 512]);
+    for at in from..to {
+        if disk::read(at, &mut s).is_err() { break; }
+        if s != zero && disk::write(at, &zero).is_err() { break; }
+    }
+    let _ = disk::flush();
+}
+
+/// Rewrites both copies and wipes everything else the two slots ever held.
+fn rewrite_all() -> Result<(), &'static str> {
+    FS.with(|f| {
+        if !f.mounted { return Err("disk not formatted for NovaOS (run: format yes)"); }
+        store(&f.files)?;
+        let (_, at) = CURRENT.with(|c| *c);
+        let other = if at == 0 { second() } else { 0 };
+        scrub(other, other + second());
+        store(&f.files)?;
+        let h = header(other).ok_or("disk error")?;
+        let used = u32::from_le_bytes(h[8..12].try_into().unwrap()).div_ceil(512);
+        scrub(other + 1 + used, other + second());
+        let h = header(at).ok_or("disk error")?;
+        let used = u32::from_le_bytes(h[8..12].try_into().unwrap()).div_ceil(512);
+        scrub(at + 1 + used, at + second());
+        f.dirty = false;
+        Ok(())
+    })
+}
+
+/// Turns encryption on, or changes the disk password.
+pub fn encrypt(password: &str) -> Result<(), &'static str> {
+    let before = KEY.with(|k| *k);
+    let mut salt = [0; 16];
+    salt.copy_from_slice(&unique(&[password.as_bytes()])[..16]);
+    KEY.with(|k| *k = Some((derive(password, &salt), salt)));
+    rewrite_all().inspect_err(|_| KEY.with(|k| *k = before))
+}
+pub fn decrypt() -> Result<(), &'static str> {
+    let before = KEY.with(|k| *k);
+    KEY.with(|k| *k = None);
+    rewrite_all().inspect_err(|_| KEY.with(|k| *k = before))
+}
+
+/// Opens an encrypted disk. False means the password is wrong (or both copies are damaged).
+pub fn unlock(password: &str) -> bool {
+    for (at, h) in copies() {
+        if h[28] != 1 { continue; }
+        let Some(mut data) = body(at, &h) else { continue };
+        if data.len() < 16 { continue; }
+        let mut salt = [0; 16];
+        salt.copy_from_slice(&h[29..45]);
+        let key = derive(password, &salt);
+        let tag = Tag::clone_from_slice(&data.split_off(data.len() - 16));
+        let aad: Vec<u8> = h[..20].iter().chain(&h[28..45]).copied().collect();
+        let cipher = XChaCha20Poly1305::new(&key.into());
+        if cipher.decrypt_in_place_detached(XNonce::from_slice(&h[45..69]), &aad, &mut data, &tag).is_err() { continue; }
+        let Some(files) = parse(&data) else { continue };
+        KEY.with(|k| *k = Some((key, salt)));
+        CURRENT.with(|c| *c = (sequence(&h), at));
+        LOCKED.with(|l| *l = false);
+        FS.with(|f| { f.files = files; f.mounted = true; f.dirty = false; });
+        return true;
+    }
+    false
 }
 
 /// Formats only a disk whose first sector is all zeros, so nothing of anyone's is erased.
@@ -93,20 +216,28 @@ pub fn format_if_blank() {
     let mut s = [0; 512];
     let blank = |at: u32, s: &mut [u8; 512]| disk::read(at, s).is_ok() && s.iter().all(|&b| b == 0);
     // Some formats leave the first sectors empty, so look well past them and at the second slot.
-    if !FS.with(|f| f.mounted) && (0..128).chain([SLOT]).all(|at| blank(at, &mut s)) { let _ = format(); }
+    if !FS.with(|f| f.mounted) && (0..128).chain([second()]).all(|at| blank(at, &mut s)) { let _ = format(); }
 }
 
 pub fn mount() -> bool {
-    let found = load();
-    FS.with(|f| match found {
-        Some(files) => { f.files = files; f.mounted = true; true }
-        None => {
-            f.files.insert("welcome.txt".into(), b"Welcome to NovaOS. Type 'help' in Terminal.".to_vec());
-            false
+    // A disk with room for two large copies gets the large layout.
+    let room = disk::sectors() as usize >= 2 * (1 + BIG / 512);
+    CAPACITY.with(|c| *c = if room { BIG } else { SMALL });
+    for (at, h) in copies() {
+        if h[28] == 1 && &h[..8] == MAGIC {
+            LOCKED.with(|l| *l = true);
+            return true;
         }
-    })
+        let Some(files) = body(at, &h).and_then(|d| parse(&d)) else { continue };
+        CURRENT.with(|c| *c = (sequence(&h), at));
+        FS.with(|f| { f.files = files; f.mounted = true; });
+        return true;
+    }
+    FS.with(|f| { f.files.insert("welcome.txt".into(), b"Welcome to NovaOS. Type 'help' in Terminal.".to_vec()); });
+    false
 }
 pub fn format() -> Result<(), &'static str> {
+    if locked() { return Err("unlock the disk first"); }
     FS.with(|f| { store(&f.files)?; f.mounted = true; f.dirty = false; Ok(()) })
 }
 pub fn sync() -> Result<(), &'static str> {
@@ -120,6 +251,12 @@ pub fn sync() -> Result<(), &'static str> {
 pub fn autosave() {
     if FS.with(|f| f.mounted && f.dirty) { let _ = sync(); }
 }
+/// Every stored name below `dir`, including folder markers.
+pub fn under(dir: &str) -> Vec<String> {
+    FS.with(|f| f.files.keys().filter(|k| k.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))).cloned().collect())
+}
+pub fn names() -> Vec<String> { FS.with(|f| f.files.keys().cloned().collect()) }
+pub fn used() -> usize { FS.with(|f| f.files.iter().map(|(n, d)| n.len() + d.len() + 6).sum()) }
 /// Entries directly inside `dir` ("" is the root). Folder names end in '/'.
 pub fn list(dir: &str) -> Vec<(String, usize)> {
     let prefix = if dir.is_empty() { String::new() } else { alloc::format!("{dir}/") };
@@ -148,7 +285,7 @@ pub fn write(name: &str, data: &[u8]) -> Result<(), &'static str> {
     if name.is_empty() || name.len() > 64 { return Err("name must be 1-64 characters"); }
     FS.with(|f| {
         let total: usize = f.files.iter().filter(|(n, _)| n.as_str() != name).map(|(n, d)| n.len() + d.len() + 6).sum();
-        if total + name.len() + data.len() + 6 > LIMIT { return Err("file system full"); }
+        if total + name.len() + data.len() + 6 > capacity() { return Err("file system full"); }
         f.files.insert(name.into(), data.to_vec());
         f.dirty = true;
         Ok(())

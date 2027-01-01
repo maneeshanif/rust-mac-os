@@ -31,9 +31,22 @@ pub fn read(lba: u32, buf: &mut [u8; 512]) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Queues one sector. Call `flush` before relying on it being on the platter.
 pub fn write(lba: u32, buf: &[u8; 512]) -> Result<(), &'static str> {
     command(lba, 0x30)?;
     for c in buf.chunks_exact(2) { unsafe { outw(0x1F0, u16::from_le_bytes([c[0], c[1]])) } }
-    unsafe { outb(0x1F7, 0xE7) }; // flush cache
     wait(false)
+}
+
+pub fn flush() -> Result<(), &'static str> {
+    unsafe { outb(0x1F7, 0xE7) };
+    wait(false)
+}
+
+/// Number of sectors on the disk (ATA IDENTIFY), or 0 if there is none.
+pub fn sectors() -> u32 {
+    if command(0, 0xEC).is_err() { return 0; }
+    let mut id = [0u16; 256];
+    for w in id.iter_mut() { *w = unsafe { inw(0x1F0) }; }
+    id[60] as u32 | (id[61] as u32) << 16
 }

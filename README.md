@@ -1,4 +1,4 @@
-# NovaOS 0.7
+# NovaOS 0.8
 
 A Mac-style, AI-native operating system in Rust, with original artwork.
 
@@ -84,4 +84,18 @@ Use a virtual machine. `format yes` overwrites the first ATA disk.
 - **Crash safety:** the disk keeps two copies and a save never overwrites the newest one. A faulty program is ended; a kernel crash restarts the machine.
 - Also `echo grep wc head tail sort uniq history man cp mv touch`, pipes and `>` / `>>`, and new app icons.
 
-Limits: the disk is **not encrypted**, so anyone with the disk image can read the files. Programs run from the built-in set only. It has been tested in the QEMU emulator, not on physical hardware. It is not yet ready for production or business data.
+Limits: Programs run from the built-in set only. It has been tested in the QEMU emulator, not on physical hardware. It is not yet ready for production or business data.
+
+## New in 0.8
+
+Progress against macOS, Ubuntu and Windows is tracked in [PARITY.md](PARITY.md).
+
+- **Storage:** 8 MB of files on a 64 MB disk (older small disks stay at 1 MB).
+- **Disk encryption:** `encrypt` (administrator) sets a disk password, asked at every start. `encrypt off` removes it. A forgotten password cannot be recovered.
+- **Files:** N new file, F new folder, R rename, C copy, X cut, V paste, D or Delete moves to Trash. Or use the buttons.
+- **Clipboard:** Ctrl+C, Ctrl+X, Ctrl+V copy the whole document or input line.
+- **Screenshots:** F12 or PrintScreen, saved in your `shots` folder.
+- **Windows:** Ctrl+arrows snap left, right, maximize, restore.
+- **Search:** F1 also finds files by name.
+
+Encryption has had no outside security review. Saving a large disk pauses the screen briefly.

@@ -1,5 +1,5 @@
 //! Desktop: menu bar, dock, animated windows and the built-in apps.
-use crate::{agent::{self, Agent}, apps::{Calc, Settings, Snake}, clock, fs, gfx::{mix, Canvas, Face, Fonts, Screen, CHEVRON, FILE, SEARCH}, theme::{Theme, DARK, LIGHT, WALLS}, gate::{Event, Gate, Mode}, perm, security, unix, interrupts::AI_RX, io::*, mem, net::Net, sched};
+use crate::{files::{self, Act, Files}, agent::{self, Agent}, apps::{Calc, Settings, Snake}, clock, fs, gfx::{mix, Canvas, Face, Fonts, Screen, FILE, SEARCH}, theme::{Theme, DARK, LIGHT, WALLS}, gate::{Event, Gate, Mode}, perm, security, unix, interrupts::AI_RX, io::*, mem, net::Net, sched};
 use alloc::{format, string::{String, ToString}, vec::Vec};
 
 const TITLES: [&str; APPS] = ["Terminal", "Files", "Activity", "AI", "Editor", "Calculator", "Snake", "Settings"];
@@ -15,7 +15,7 @@ const BOOT: u64 = 220;
 const ICON: i32 = 52;
 
 #[derive(Clone, Copy)]
-struct Win { x: i32, y: i32, w: i32, h: i32, open: bool, shown: i32, zoomed: bool, minimized: bool, vis: (i32, i32, i32, i32) }
+struct Win { x: i32, y: i32, w: i32, h: i32, open: bool, shown: i32, zoomed: bool, snap: u8, minimized: bool, vis: (i32, i32, i32, i32) }
 
 /// Ease-out cubic: 0..=STEPS in, 0..=256 out.
 fn ease(t: i32) -> i32 {
@@ -37,7 +37,10 @@ pub struct Desktop {
     drag: Option<(usize, i32, i32)>,
     resize: Option<usize>,
     cwd: String,
-    files_dir: String,
+    files: Files,
+    clip: String,
+    ctrl: bool,
+    shoot: bool,
     edit_name: String,
     edit_text: String,
     edit_status: &'static str,
@@ -50,7 +53,6 @@ pub struct Desktop {
     ai_input: String,
     ai_partial: Vec<u8>,
     waiting: bool,
-    viewing: Option<String>,
     wall: Canvas,
     frost: Canvas,
     fonts: Fonts,
@@ -119,15 +121,15 @@ impl Desktop {
         let settings = Settings::load();
         let win = |i: i32| {
             let (x, y, w, h) = (60 + (i % 5) * 90, 60 + (i % 5) * 50, if i == 5 { 320 } else { 600 }, if i == 5 { 420 } else { 380 });
-            Win { x, y, w, h, open: false, shown: 0, zoomed: false, minimized: false, vis: (x, y, w, h) }
+            Win { x, y, w, h, open: false, shown: 0, zoomed: false, snap: 0, minimized: false, vis: (x, y, w, h) }
         };
         let wall = wallpaper(screen.w, screen.h, settings.wall);
         let frost = wall.blurred(14);
         let d = Desktop { wins: core::array::from_fn(|i| win(i as i32)), order: [7, 6, 5, 4, 3, 2, 1, 0], resize: None, cwd: String::new(),
-            files_dir: String::new(), edit_name: String::new(), edit_text: String::new(), edit_status: "", proposal: None,
+            files: Files::default(), clip: String::new(), ctrl: false, shoot: false, edit_name: String::new(), edit_text: String::new(), edit_status: "", proposal: None,
             agent: Agent::default(), net: Net::new(), mx: screen.w / 2, my: screen.h / 2,
             down: false, drag: None, term: Vec::new(), input: String::new(), ai_log: Vec::new(), ai_input: String::new(),
-            ai_partial: Vec::new(), waiting: false, viewing: None, wall, frost, fonts: Fonts::new(), cache: Default::default(), stale: [true; APPS], last_focus: None, dirty: true, calc: Calc::default(), history: Vec::new(), gate: Gate::new(), user: String::new(), admin: false, idle_since: ticks(), snake: Snake::default(), settings,
+            ai_partial: Vec::new(), waiting: false, wall, frost, fonts: Fonts::new(), cache: Default::default(), stale: [true; APPS], last_focus: None, dirty: true, calc: Calc::default(), history: Vec::new(), gate: Gate::new(), user: String::new(), admin: false, idle_since: ticks(), snake: Snake::default(), settings,
             mag: [0; APPS], bounce: [0; APPS], spotlight: None, spot_t: 0, toast: (String::new(), 0, 0), born: ticks(),
             shift: false, extended: false };
         d
@@ -256,7 +258,7 @@ impl Desktop {
         for w in &mut self.wins { w.open = false; w.minimized = false; w.shown = 0; }
         self.cache = Default::default();
         self.term.clear(); self.history.clear(); self.input.clear(); self.ai_input.clear(); self.ai_log.clear(); self.ai_partial.clear();
-        self.proposal = None; self.waiting = false; self.agent = Agent::default(); self.cwd.clear(); self.files_dir.clear(); self.viewing = None;
+        self.proposal = None; self.waiting = false; self.agent = Agent::default(); self.cwd.clear(); self.files = Files::default(); self.clip.clear();
         self.edit_name.clear(); self.edit_text.clear(); self.calc = Calc::default(); self.spotlight = None; self.toast = (String::new(), 0, 0);
         self.user.clear(); self.admin = false;
         self.gate.show(Mode::Login, "", false);
@@ -270,10 +272,17 @@ impl Desktop {
                 self.admin = u.admin;
                 fs::format_if_blank();
                 let _ = fs::sync();
-                self.print(&format!("NovaOS 0.7. Signed in as {}. Type 'help' for commands.", self.user));
+                self.print(&format!("NovaOS 0.8. Signed in as {}. Type 'help' for commands.", self.user));
                 self.open(0);
             }
             Event::Done(msg) => { security::audit(&self.user, &msg); self.print(&msg); }
+            Event::DiskOpened => {
+                // Settings and wallpaper live on the disk that has just been opened.
+                self.settings = Settings::load();
+                self.wall = wallpaper(self.wall.w, self.wall.h, self.settings.wall);
+                self.frost = self.wall.blurred(14);
+                self.stale = [true; APPS];
+            }
             Event::Unlocked | Event::None => {}
         }
         self.idle_since = ticks();
@@ -313,7 +322,7 @@ impl Desktop {
                 Some(i) => self.open(i),
                 None => self.print("apps: terminal files activity ai editor calculator snake settings"),
             },
-            "help" => self.print("desktop: F1 search  open <app>\nfiles: ls cd pwd mkdir cat write rm cp mv touch edit sync format\nunix: echo grep wc head tail sort uniq history man whoami uname\npipes: ls | grep txt | wc -l    save: echo hi > a.txt  (>> adds)\nsystem: mem ps uptime vmtest lspci net tz date reboot shutdown\naccounts: users useradd passwd lock logout log\ntrash: trash restore emptytrash (rm -f deletes for good)\nprocesses: run <hello|count|spin|crash>  kill <pid>\nAI: ask <text>  ai url <http://..>  ai model <name>  ai off"),
+            "help" => self.print("desktop: F1 search  F12 screenshot  ctrl+arrows snap  ctrl+c/x/v  open <app>\ndisk: df encrypt encrypt off\nfiles: ls cd pwd mkdir cat write rm cp mv touch edit sync format\nunix: echo grep wc head tail sort uniq history man whoami uname\npipes: ls | grep txt | wc -l    save: echo hi > a.txt  (>> adds)\nsystem: mem ps uptime vmtest lspci net tz date reboot shutdown\naccounts: users useradd passwd lock logout log\ntrash: trash restore emptytrash (rm -f deletes for good)\nprocesses: run <hello|count|spin|crash>  kill <pid>\nAI: ask <text>  ai url <http://..>  ai model <name>  ai off"),
             "ls" if !self.may(&self.path(rest), false) => self.print("permission denied"),
             "ls" => for (n, len) in self.list_dir(&self.path(rest)) { self.print(&format!("{len:>7}  {n}")) },
             "pwd" => self.print(&format!("/{}", self.cwd)),
@@ -346,6 +355,14 @@ impl Desktop {
                 self.print("Trash emptied");
             }
             "lock" => self.lock(),
+            "df" => self.print(&format!("{} of {} KiB used, {}", fs::used() / 1024, fs::capacity() / 1024, if fs::encrypted() { "encrypted" } else { "not encrypted" })),
+            "encrypt" if !self.admin => self.print("permission denied: administrators only"),
+            "encrypt" if rest == "off" => {
+                let r = fs::decrypt();
+                if r.is_ok() { security::audit(&self.user, "turned disk encryption off"); }
+                self.print(r.map(|_| "the disk is no longer encrypted").unwrap_or_else(|e| e));
+            }
+            "encrypt" => { let me = self.user.clone(); self.gate.show(Mode::SetDisk, &me, false) }
             "logout" => self.logout(),
             "passwd" => { let me = self.user.clone(); self.gate.show(Mode::ChangePassword, &me, false) }
             "useradd" => {
@@ -422,7 +439,7 @@ impl Desktop {
             "history" => lines(self.history.clone()),
             "whoami" => format!("{}\n", self.user),
             "log" if self.admin => security::log(),
-            "uname" => if rest == "-a" { "NovaOS 0.7 x86_64 (own Rust kernel, not Linux)\n".to_string() } else { "NovaOS\n".to_string() },
+            "uname" => if rest == "-a" { "NovaOS 0.8 x86_64 (own Rust kernel, not Linux)\n".to_string() } else { "NovaOS\n".to_string() },
             "man" => format!("{}\n", unix::man(rest).ok_or("no manual entry (try: man grep, man pipe)")?),
             _ if unix::is_filter(cmd) => {
                 // "grep text file" or "wc file": the last word is the file if it exists.
@@ -495,13 +512,26 @@ impl Desktop {
         self.idle_since = ticks();
         if self.born != 0 { return; }
         if code == 0xE0 { self.extended = true; return; }
-        // Arrow keys arrive as extended codes; they steer Snake.
+        if code == 0x1D { self.extended = false; self.ctrl = true; return; }
+        if code == 0x9D { self.extended = false; self.ctrl = false; return; }
+        // Arrows, Delete and PrintScreen arrive as extended codes.
         if core::mem::take(&mut self.extended) {
             if self.gate.mode != Mode::Open { return; }
-            let dir = match code { 0x48 => b'w', 0x50 => b's', 0x4B => b'a', 0x4D => b'd', _ => return };
-            if self.focused() == Some(6) { self.snake.key(dir); self.stale[6] = true; self.dirty = true; }
+            self.dirty = true;
+            if code == 0x37 { self.shoot = true; return; }
+            let Some(f) = self.focused() else { return };
+            self.stale[f] = true;
+            if self.ctrl { return self.snap(f, code); }
+            match (f, code) {
+                (1, 0x48) => self.files.step(-1, &self.user, self.admin),
+                (1, 0x50) => self.files.step(1, &self.user, self.admin),
+                (1, 0x53) => { self.files.key(b'd', &self.user, self.admin); }
+                (6, _) => { let dir = match code { 0x48 => b'w', 0x50 => b's', 0x4B => b'a', 0x4D => b'd', _ => return }; self.snake.key(dir) }
+                _ => {}
+            }
             return;
         }
+        if code == 0x58 && self.gate.mode == Mode::Open { self.shoot = true; self.dirty = true; return; } // F12
         if code == 0x3B && self.gate.mode == Mode::Open { // F1
             self.spotlight = if self.spotlight.is_some() { None } else { Some(String::new()) };
             self.dirty = true;
@@ -526,9 +556,14 @@ impl Desktop {
                 8 => { query.pop(); }
                 32..=126 if query.len() < 20 => query.push(c as char),
                 b'\n' => {
-                    let hit = matches(query).first().copied();
+                    let q = query.clone();
                     self.spotlight = None;
-                    if let Some(i) = hit { self.open(i); }
+                    if let Some(&i) = matches(&q).first() { self.open(i); }
+                    else if let Some(path) = self.find(&q).into_iter().next() {
+                        self.files.reveal(&path, &self.user, self.admin);
+                        self.stale[1] = true;
+                        self.open(1);
+                    }
                 }
                 _ => {}
             }
@@ -536,6 +571,11 @@ impl Desktop {
         }
         let Some(f) = self.focused() else { return };
         self.stale[f] = true;
+        if self.ctrl { return self.clipboard(f, c.to_ascii_lowercase()); }
+        if f == 1 {
+            if let Act::Edit(p) = self.files.key(c, &self.user, self.admin) { self.edit(p) }
+            return;
+        }
         if f == 5 { return self.calc.press(c); }
         if f == 6 { return self.snake.key(c); }
         if f == 4 {
@@ -565,6 +605,64 @@ impl Desktop {
         }
     }
 
+    /// Files whose path contains the query, leaving out Trash and system files.
+    fn find(&self, query: &str) -> Vec<String> {
+        let q = query.to_ascii_lowercase();
+        if q.len() < 2 { return Vec::new(); }
+        fs::names().into_iter()
+            .filter(|n| !n.ends_with('/') && !n.contains(".trash/") && !n.starts_with("system/"))
+            .filter(|n| n.to_ascii_lowercase().contains(&q) && self.may(n, false))
+            .take(5).collect()
+    }
+
+    /// Copy, cut and paste of whole text: the document, the input line, or the last output.
+    fn clipboard(&mut self, f: usize, c: u8) {
+        if f == 1 { self.files.key(c, &self.user, self.admin); return; }
+        match (f, c) {
+            (0, b'c') => self.clip = if self.input.is_empty() { self.term.iter().rev().find(|l| !l.starts_with('$')).cloned().unwrap_or_default() } else { self.input.clone() },
+            (0, b'x') => self.clip = core::mem::take(&mut self.input),
+            (3, b'c') => self.clip = self.ai_log.last().map(|l| l.trim_start_matches("AI: ").to_string()).unwrap_or_default(),
+            (4, b'c') => self.clip = self.edit_text.clone(),
+            (4, b'x') => { self.clip = core::mem::take(&mut self.edit_text); self.edit_status = "Esc saves"; }
+            (4, b'v') => {
+                let room = 16_000usize.saturating_sub(self.edit_text.len());
+                self.edit_text.extend(self.clip.chars().take(room));
+                self.edit_status = "Esc saves";
+                return;
+            }
+            (0, b'v') | (3, b'v') => {
+                // A pasted command is never run by itself: only its first line goes in.
+                let line: String = self.clip.lines().next().unwrap_or("").chars().filter(char::is_ascii).collect();
+                let field = if f == 0 { &mut self.input } else { &mut self.ai_input };
+                let room = 200usize.saturating_sub(field.len());
+                field.extend(line.chars().take(room));
+                return;
+            }
+            _ => return,
+        }
+        self.notify(if c == b'x' { "Cut to clipboard" } else { "Copied to clipboard" });
+    }
+
+    fn snap(&mut self, i: usize, code: u8) {
+        let w = &mut self.wins[i];
+        match code {
+            0x4B => { w.snap = 1; w.zoomed = false; }
+            0x4D => { w.snap = 2; w.zoomed = false; }
+            0x48 => { w.snap = 0; w.zoomed = true; }
+            0x50 => { w.snap = 0; w.zoomed = false; }
+            _ => {}
+        }
+    }
+
+    fn save_shot(&mut self, screen: &Canvas) {
+        let dir = format!("home/{}/shots", self.user);
+        let Some(path) = (1..100).map(|n| format!("{dir}/shot-{n}.bmp")).find(|p| fs::read(p).is_none()) else { return self.notify("Too many screenshots") };
+        match self.write_file(&path, &files::snapshot(screen)) {
+            Ok(()) => { self.stale[1] = true; self.notify(&format!("Saved {}", path.rsplit('/').next().unwrap_or(""))) }
+            Err(e) => self.notify(e),
+        }
+    }
+
     pub fn ai_bytes(&mut self) {
         while let Some(b) = AI_RX.pop() {
             if b == 4 {
@@ -583,7 +681,13 @@ impl Desktop {
 
     fn bounds(&self, s: &Screen, i: usize) -> (i32, i32, i32, i32) {
         let w = self.wins[i];
-        if w.zoomed { (8, 36, s.w - 16, s.h - 36 - 90) } else { (w.x, w.y, w.w, w.h) }
+        let (half, tall) = (s.w / 2 - 12, s.h - 36 - 90);
+        match (w.zoomed, w.snap) {
+            (true, _) => (8, 36, s.w - 16, tall),
+            (_, 1) => (8, 36, half, tall),
+            (_, 2) => (s.w / 2 + 4, 36, half, tall),
+            _ => (w.x, w.y, w.w, w.h),
+        }
     }
 
     pub fn mouse(&mut self, s: &Screen, dx: i32, dy: i32, down: bool) {
@@ -592,7 +696,14 @@ impl Desktop {
         self.dirty = true;
         let pressed = down && !self.down;
         self.down = down;
-        if !down { self.drag = None; self.resize = None; }
+        if !down {
+            // Letting go against a screen edge snaps the window there.
+            if let Some((i, ..)) = self.drag {
+                if self.mx <= 2 { self.wins[i].snap = 1; } else if self.mx >= s.w - 3 { self.wins[i].snap = 2; }
+            }
+            self.drag = None;
+            self.resize = None;
+        }
         self.idle_since = ticks();
         if self.born != 0 || self.gate.mode != Mode::Open { return; }
         // The lock button in the menu bar.
@@ -627,12 +738,21 @@ impl Desktop {
                 // Window controls sit on the right: minimise, zoom, close.
                 match (w - cx - 6).div_euclid(30) {
                     0 => { self.wins[i].open = false; self.wins[i].minimized = false; }
-                    1 => self.wins[i].zoomed = !self.wins[i].zoomed,
+                    1 => { self.wins[i].zoomed = !self.wins[i].zoomed; self.wins[i].snap = 0; }
                     2 => { self.wins[i].open = false; self.wins[i].minimized = true; }
-                    _ if !self.wins[i].zoomed => self.drag = Some((i, cx, cy)),
+                    _ if !self.wins[i].zoomed => {
+                        // Dragging a snapped window takes it out of its half.
+                        if self.wins[i].snap != 0 {
+                            self.wins[i].snap = 0;
+                            let keep = cx.min(self.wins[i].w - 100);
+                            self.wins[i].x = self.mx - keep;
+                            self.wins[i].y = y;
+                            self.drag = Some((i, keep, cy));
+                        } else { self.drag = Some((i, cx, cy)); }
+                    }
                     _ => {}
                 }
-            } else if cx >= w - 16 && cy >= h - 16 && !self.wins[i].zoomed {
+            } else if cx >= w - 16 && cy >= h - 16 && !self.wins[i].zoomed && self.wins[i].snap == 0 {
                 self.resize = Some(i);
             } else if i == 3 {
                 if self.proposal.is_some() && (h - 96..h - 60).contains(&cy) {
@@ -647,21 +767,8 @@ impl Desktop {
                     self.frost = self.wall.blurred(14);
                     self.stale = [true; APPS];
                 }
-            } else if i == 1 && cx >= 140 {
-                if self.viewing.is_some() { self.viewing = None; }
-                else if cy < 72 {
-                    let up = self.files_dir.rfind('/').unwrap_or(0);
-                    self.files_dir.truncate(up);
-                } else if let Some((name, _)) = self.list_dir(&self.files_dir).get(((cy - 72) / 30) as usize) {
-                    let full = if self.files_dir.is_empty() { name.clone() } else { format!("{}/{name}", self.files_dir) };
-                    match full.strip_suffix('/') {
-                        Some(dir) => self.files_dir = dir.to_string(),
-                        None => self.viewing = Some(full),
-                    }
-                }
             } else if i == 1 {
-                self.viewing = None;
-                self.files_dir.clear();
+                if let Act::Edit(p) = self.files.click(cx, cy, w, h, &self.user, self.admin) { self.edit(p) }
             }
             return;
         }
@@ -753,38 +860,7 @@ impl Desktop {
                 let m = c.text(f, Face::Mono, 13, 14 + n, h - 26, &self.input, 0xffffff);
                 c.rect(14 + n + m + 1, h - 24, 7, 15, 0x5cc7b6);
             }
-            1 => {
-                c.rect(0, TITLE, 140, h - TITLE, t.side);
-                c.text(f, Face::Semi, 11, 16, TITLE + 12, "Places", t.muted);
-                c.round(8, TITLE + 32, 124, 28, 6, mix(t.side, t.accent, 45), 255);
-                c.icon(1, false, 16, TITLE + 38, t.accent);
-                c.text(f, Face::Regular, 13, 40, TITLE + 37, "Nova Disk", t.text);
-                if let Some(name) = &self.viewing {
-                    c.text(f, Face::Semi, 13, 156, TITLE + 10, &format!("\u{2190}  {name}"), t.accent);
-                    let mut lines = Vec::new();
-                    push_wrapped(&mut lines, &String::from_utf8_lossy(&if perm::may(&self.user, self.admin, name, false) { fs::read(name).unwrap_or_default() } else { Vec::new() }), ((w - 180) / 8).max(8) as usize);
-                    for (n, l) in lines.iter().take(((h - 80) / 19).max(1) as usize).enumerate() { c.text(f, Face::Mono, 13, 156, 72 + n as i32 * 19, l, t.text); }
-                } else {
-                    let up = if self.files_dir.is_empty() { "Nova Disk".to_string() } else { format!("\u{2190}  {}", self.files_dir) };
-                    c.text(f, Face::Semi, 13, 156, TITLE + 10, &up, t.text);
-                    c.rect(140, 71, w - 140, 1, t.line);
-                    let items = if perm::may(&self.user, self.admin, &self.files_dir, false) { fs::list(&self.files_dir) } else { Vec::new() };
-                    if items.is_empty() { c.text(f, Face::Regular, 13, 156, 88, "This folder is empty.", t.muted); }
-                    for (n, (name, len)) in items.iter().take(((h - 76) / 30).max(0) as usize).enumerate() {
-                        let y = 72 + n as i32 * 30;
-                        if n % 2 == 1 { c.rect(140, y, w - 140, 30, mix(t.surface, t.side, 150)); }
-                        let folder = name.ends_with('/');
-                        c.icon(if folder { 1 } else { FILE }, false, 156, y + 7, if folder { t.accent } else { t.muted });
-                        c.text(f, Face::Regular, 13, 182, y + 6, name.trim_end_matches('/'), t.text);
-                        if folder { c.icon(CHEVRON, false, w - 30, y + 7, t.muted); }
-                        else {
-                            let size = format!("{len} B");
-                            let sw = f.width(Face::Regular, 13, &size);
-                            c.text(f, Face::Regular, 13, w - 16 - sw, y + 6, &size, t.muted);
-                        }
-                    }
-                }
-            }
+            1 => self.files.draw(c, f, t, TITLE, &self.user, self.admin),
             2 => {
                 let (hu, ht, fu, ft) = mem::stats();
                 let half = (w - 44) / 2;
@@ -954,6 +1030,7 @@ impl Desktop {
             s.back.round(cx - lw / 2, top - 38, lw, 26, 7, t.raised, 255);
             s.back.text(f, Face::Regular, 13, cx - lw / 2 + 10, top - 34, TITLES[i], t.text);
         }
+        let found = if self.spot_t > 0 { self.find(self.spotlight.as_deref().unwrap_or("")) } else { Vec::new() };
         let f = &mut self.fonts;
         if self.toast.2 > 0 {
             let x = sw - self.toast.2;
@@ -966,11 +1043,11 @@ impl Desktop {
             let p = ease(self.spot_t.min(STEPS));
             let query = self.spotlight.as_deref().unwrap_or("");
             let hits = matches(query);
-            let (x, y, h) = (sw / 2 - 220, lerp(110, 132, p), 58 + hits.len() as i32 * 34);
+                        let (x, y, h) = (sw / 2 - 220, lerp(110, 132, p), 58 + (hits.len() + found.len()) as i32 * 34);
             s.back.shadow(x, y, 440, h, 32, (p * 130 / 256) as u32);
             s.back.round(x, y, 440, h, 14, t.raised, (p * 255 / 256) as u32);
             s.back.icon(SEARCH, false, x + 18, y + 18, t.muted);
-            let (text, color) = if query.is_empty() { ("Search apps", t.muted) } else { (query, t.text) };
+            let (text, color) = if query.is_empty() { ("Search apps and files", t.muted) } else { (query, t.text) };
             s.back.text(f, Face::Regular, 18, x + 44, y + 12, text, color);
             for (n, i) in hits.iter().enumerate() {
                 let row = y + 50 + n as i32 * 34;
@@ -979,7 +1056,16 @@ impl Desktop {
                 s.back.image(ART[*i], x + 17, row + 5, 22);
                 s.back.text(f, Face::Regular, 13, x + 46, row + 7, TITLES[*i], ink);
             }
+            for (n, path) in found.iter().enumerate() {
+                let row = y + 50 + (hits.len() + n) as i32 * 34;
+                let first = hits.is_empty() && n == 0;
+                if first { s.back.round(x + 8, row, 424, 32, 8, t.accent, 255); }
+                let ink = if first { t.on_accent } else { t.text };
+                s.back.icon(FILE, false, x + 20, row + 8, ink);
+                s.back.text(f, Face::Regular, 13, x + 46, row + 7, path, ink);
+            }
         }
+        if core::mem::take(&mut self.shoot) { self.save_shot(&s.back); }
         self.cursor(s);
     }
 

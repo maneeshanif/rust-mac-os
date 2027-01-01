@@ -8,6 +8,7 @@ mod agent;
 mod apps;
 mod clock;
 mod disk;
+mod files;
 mod fs;
 mod gdt;
 mod gfx;
@@ -138,7 +139,7 @@ pub extern "C" fn kmain(info: *const u8) -> ! {
     assert!(kind == 1 && (bpp == 32 || bpp == 24) && addr < (1 << 32), "unsupported framebuffer");
     let mut screen = gfx::Screen::new(addr, pitch, w, h, bpp);
 
-    io::log(if fs::mount() { "fs: loaded from disk" } else { "fs: in memory (disk not formatted)" });
+    io::log(if fs::mount() { if fs::locked() { "fs: disk is encrypted" } else { "fs: loaded from disk" } } else { "fs: in memory (disk not formatted)" });
     gdt::init();
     sched::init();
     sched::spawn("autosave", autosave_task);

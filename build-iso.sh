@@ -5,7 +5,8 @@ set -e
 cd "$(dirname "$0")"
 export RUSTC_BOOTSTRAP=1
 [ -n "$RUST_SRC" ] && export __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC"
-(cd kernel && "${CARGO:-cargo}" build --release)
+# The cipher crates must use plain code: the kernel has no SSE.
+(cd kernel && "${CARGO:-cargo}" build --release --config 'build.rustflags=["--cfg","chacha20_force_soft","--cfg","poly1305_force_soft"]')
 rm -rf build && mkdir -p build/boot/grub
 cp kernel/target/x86_64-unknown-none/release/nova-kernel build/boot/kernel.elf
 printf 'set timeout=1\ninsmod all_video\nmenuentry "NovaOS" {\n  multiboot2 /boot/kernel.elf\n  boot\n}\n' > build/boot/grub/grub.cfg

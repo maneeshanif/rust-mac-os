@@ -1,20 +1,21 @@
 //! Setup, sign-in, lock and password screens.
-use crate::{gfx::{Canvas, Face, Fonts}, security::{self, User}, sched::TICKS, theme::Theme};
+use crate::{fs, gfx::{Canvas, Face, Fonts}, security::{self, User}, sched::TICKS, theme::Theme};
 use alloc::{format, string::{String, ToString}};
 use core::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Mode { Open, Setup, Login, Locked, NewUser, ChangePassword }
+pub enum Mode { Open, Setup, Login, Locked, NewUser, ChangePassword, Unlock, SetDisk }
 
-pub enum Event { None, SignedIn(User), Unlocked, Done(String) }
+pub enum Event { None, SignedIn(User), Unlocked, DiskOpened, Done(String) }
 
 pub struct Gate { pub mode: Mode, fields: [String; 3], at: usize, error: String, fails: u32, until: u64, target: String, admin: bool }
 
 impl Gate {
     pub fn new() -> Self {
-        let mode = if security::users().is_empty() { Mode::Setup } else { Mode::Login };
+        let mode = if fs::locked() { Mode::Unlock } else { Self::start() };
         Gate { mode, fields: Default::default(), at: 0, error: String::new(), fails: 0, until: 0, target: String::new(), admin: false }
     }
+    fn start() -> Mode { if security::users().is_empty() { Mode::Setup } else { Mode::Login } }
     pub fn show(&mut self, mode: Mode, target: &str, admin: bool) {
         self.mode = mode;
         self.fields = Default::default();
@@ -31,6 +32,8 @@ impl Gate {
             Mode::Locked => &[("Password", true)],
             Mode::NewUser => &[("Password", true), ("Confirm password", true)],
             Mode::ChangePassword => &[("Current password", true), ("New password", true), ("Confirm new password", true)],
+            Mode::Unlock => &[("Disk password", true)],
+            Mode::SetDisk => &[("New disk password", true), ("Confirm disk password", true)],
             Mode::Open => &[],
         }
     }
@@ -40,7 +43,7 @@ impl Gate {
         match c {
             b'\t' => self.at = (self.at + 1) % n,
             8 => { self.fields[self.at].pop(); }
-            0x1b if matches!(self.mode, Mode::NewUser | Mode::ChangePassword) => self.show(Mode::Open, "", false),
+            0x1b if matches!(self.mode, Mode::NewUser | Mode::ChangePassword | Mode::SetDisk) => self.show(Mode::Open, "", false),
             b'\n' if self.at + 1 < n => self.at += 1,
             b'\n' => return self.submit(),
             32..=126 if self.fields[self.at].len() < 64 => self.fields[self.at].push(c as char),
@@ -98,6 +101,23 @@ impl Gate {
                 self.show(Mode::Open, "", false);
                 Event::Done("password changed".to_string())
             }
+            Mode::Unlock => {
+                if !fs::unlock(&a) {
+                    self.fails += 1;
+                    if self.fails >= 3 { self.until = now + 100 * ((self.fails - 2) as u64 * 5).min(60); }
+                    return self.fail("Wrong disk password.");
+                }
+                self.fails = 0;
+                self.show(Self::start(), "", false);
+                Event::DiskOpened
+            }
+            Mode::SetDisk => {
+                if a.len() < 8 { return self.fail("Use at least 8 characters."); }
+                if a != b { return self.fail("The two passwords do not match."); }
+                if let Err(e) = fs::encrypt(&a) { return self.fail(e); }
+                self.show(Mode::Open, "", false);
+                Event::Done("the disk is now encrypted".to_string())
+            }
             Mode::Open => Event::None,
         }
     }
@@ -108,6 +128,8 @@ impl Gate {
             Mode::Locked => ("Screen locked", format!("Signed in as {}", self.target)),
             Mode::NewUser => ("New account", format!("Choose a password for {}", self.target)),
             Mode::ChangePassword => ("Change password", format!("For {}. Press Esc to cancel.", self.target)),
+            Mode::Unlock => ("Unlock NovaOS", String::from("This disk is encrypted.")),
+            Mode::SetDisk => ("Encrypt the disk", String::from("If you forget this password, the files are lost.")),
             Mode::Open => return,
         };
         let n = self.layout().len() as i32;
