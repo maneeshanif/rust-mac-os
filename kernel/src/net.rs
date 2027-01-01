@@ -139,7 +139,7 @@ impl Net {
         Some(Net { dev, iface, sockets, dhcp, tcp, ip: None, req: None, port: 49152 })
     }
 
-    pub fn busy(&self) -> bool { self.req.is_some() }
+    pub fn cancel(&mut self) { self.req = None; }
 
     /// Starts a POST of a JSON body to <url><suffix>. The reply arrives from poll().
     pub fn post(&mut self, url: &str, suffix: &str, body: &str) -> Result<(), &'static str> {

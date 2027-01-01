@@ -1,10 +1,12 @@
 [package]
 name = "nova-kernel"
-version = "0.4.0"
+version = "0.7.0"
 edition = "2021"
 
 [dependencies]
-font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+fontdue = { version = "0.9", default-features = false, features = ["hashbrown"] }
 serde_json = { version = "1.0.158", default-features = false, features = ["alloc"] }
 smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dhcpv4"] }
 

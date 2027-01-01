@@ -5,3 +5,4 @@ nova-disk.img
 *.zip
 *.iso
 *.img
+_to_delete/

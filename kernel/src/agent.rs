@@ -8,12 +8,25 @@ const SYSTEM: &str = "You are the assistant inside NovaOS. Answer briefly in pla
 If doing the task needs the OS, end with exactly one line 'RUN: <command>'. \
 Commands: ls, cat <file>, write <file> <text>, mkdir <dir>, mem, ps, run <hello|count|spin|crash>, kill <pid>.";
 
-/// Commands the model is allowed to propose. Nothing destructive.
+/// Resolves ".", ".." and extra slashes against the root, the same way the shell does.
+pub fn resolve(base: &str, name: &str) -> String {
+    let mut parts: Vec<&str> = if name.starts_with('/') { Vec::new() } else { base.split('/').filter(|p| !p.is_empty()).collect() };
+    for p in name.split('/') {
+        match p { "" | "." => {} ".." => { parts.pop(); } _ => parts.push(p) }
+    }
+    parts.join("/")
+}
+
+/// Commands the model is allowed to propose. Nothing destructive. Paths are
+/// checked after resolution, and proposals always run from the root folder.
 pub fn allowed(cmd: &str) -> bool {
-    let verb = cmd.split(' ').next().unwrap_or("");
-    let path = cmd.split(' ').nth(1).unwrap_or("");
+    let mut words = cmd.split(' ');
+    let (verb, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let target = resolve("", path);
+    // A pipe or redirect would let a harmless verb write anywhere.
+    if verb != "write" && cmd.contains(['|', '>']) { return false; }
     matches!(verb, "ls" | "cat" | "write" | "mkdir" | "mem" | "ps" | "run" | "kill")
-        && !(matches!(verb, "write" | "mkdir") && path.trim_start_matches('/').starts_with("system"))
+        && !(matches!(verb, "write" | "mkdir") && (target == "system" || target.starts_with("system/")))
 }
 
 pub fn setting(name: &str) -> String {

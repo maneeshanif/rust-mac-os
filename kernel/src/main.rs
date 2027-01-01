@@ -16,6 +16,11 @@ mod io;
 mod mem;
 mod net;
 mod sched;
+mod theme;
+mod gate;
+mod perm;
+mod security;
+mod unix;
 mod ui;
 
 use alloc::{format, string::String, vec::Vec};
@@ -44,9 +49,17 @@ extern "C" { static __kernel_end: u8; }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    io::serial_write(io::COM1, "KERNEL PANIC: ");
-    if let Some(s) = info.message().as_str() { io::serial_write(io::COM1, s); }
-    loop { unsafe { asm!("cli", "hlt") } }
+    unsafe { asm!("cli") }
+    // Written straight to the serial port: after a crash the heap cannot be trusted.
+    struct Serial;
+    impl core::fmt::Write for Serial {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result { io::serial_write(io::COM1, s); Ok(()) }
+    }
+    let _ = core::fmt::write(&mut Serial, format_args!("KERNEL PANIC: {}\nrestarting\n", info.message()));
+    // Restart instead of hanging. The disk keeps its last complete save.
+    for _ in 0..3_000_000 { unsafe { io::inb(0x80) }; }
+    unsafe { io::outb(0x64, 0xFE) }
+    loop { unsafe { asm!("hlt") } }
 }
 
 pub fn pci_list() -> Vec<String> {

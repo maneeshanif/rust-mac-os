@@ -25,14 +25,27 @@ unsafe fn set(vector: usize, handler: usize) {
 // A fault inside a user process only ends that process; in the kernel it halts.
 fn die(what: &str, f: &Frame) -> ! {
     if f.cs & 3 == 3 { crate::sched::kill_current(what) }
-    log(&alloc::format!("KERNEL FAULT: {what} at {:#x}", f.ip));
-    loop { unsafe { asm!("cli", "hlt") } }
+    panic!("{what} at {:#x}", f.ip)
 }
-extern "x86-interrupt" fn divide(f: Frame) { die("divide by zero", &f) }
-extern "x86-interrupt" fn invalid_op(f: Frame) { die("invalid opcode", &f) }
-extern "x86-interrupt" fn gp_fault(f: Frame, _code: u64) { die("general protection fault", &f) }
-extern "x86-interrupt" fn page_fault(f: Frame, _code: u64) { die("page fault (memory protection)", &f) }
+// Every processor exception has a handler, so none can escalate into a silent reset.
+macro_rules! fault {
+    ($($f:ident = $what:literal;)*) => { $(extern "x86-interrupt" fn $f(f: Frame) { die($what, &f) })* };
+}
+macro_rules! fault_code {
+    ($($f:ident = $what:literal;)*) => { $(extern "x86-interrupt" fn $f(f: Frame, _code: u64) { die($what, &f) })* };
+}
+fault! {
+    divide = "divide by zero"; debug = "debug trap"; nmi = "non-maskable interrupt"; breakpoint = "breakpoint";
+    overflow = "overflow"; bound = "bound range exceeded"; invalid_op = "invalid opcode"; no_fpu = "device not available";
+    x87 = "x87 floating point"; simd = "SIMD floating point"; virt = "virtualisation"; reserved = "reserved exception";
+}
+fault_code! {
+    bad_tss = "invalid TSS"; no_segment = "segment not present"; stack = "stack fault";
+    gp_fault = "general protection fault"; page_fault = "page fault (memory protection)";
+    alignment = "alignment check"; control = "control protection"; vmm = "VMM communication"; secure = "security exception";
+}
 extern "x86-interrupt" fn double_fault(f: Frame, _code: u64) -> ! { die("double fault", &f) }
+extern "x86-interrupt" fn machine_check(f: Frame) -> ! { die("machine check", &f) }
 
 // A latched interrupt may arrive after its byte was already polled, so check the
 // controller status (bit 0: data waiting, bit 5: it came from the mouse) first.
@@ -53,10 +66,37 @@ fn ps2(port: u16, v: u8) { wait_write(); unsafe { outb(port, v) } }
 pub fn init() {
     unsafe {
         set(0, divide as *const () as usize);
+        set(1, debug as *const () as usize);
+        set(2, nmi as *const () as usize);
+        set(3, breakpoint as *const () as usize);
+        set(4, overflow as *const () as usize);
+        set(5, bound as *const () as usize);
         set(6, invalid_op as *const () as usize);
+        set(7, no_fpu as *const () as usize);
         set(8, double_fault as *const () as usize);
+        set(9, reserved as *const () as usize);
+        set(10, bad_tss as *const () as usize);
+        set(11, no_segment as *const () as usize);
+        set(12, stack as *const () as usize);
         set(13, gp_fault as *const () as usize);
         set(14, page_fault as *const () as usize);
+        set(15, reserved as *const () as usize);
+        set(16, x87 as *const () as usize);
+        set(17, alignment as *const () as usize);
+        set(18, machine_check as *const () as usize);
+        set(19, simd as *const () as usize);
+        set(20, virt as *const () as usize);
+        set(21, control as *const () as usize);
+        set(22, reserved as *const () as usize);
+        set(23, reserved as *const () as usize);
+        set(24, reserved as *const () as usize);
+        set(25, reserved as *const () as usize);
+        set(26, reserved as *const () as usize);
+        set(27, reserved as *const () as usize);
+        set(28, reserved as *const () as usize);
+        set(29, vmm as *const () as usize);
+        set(30, secure as *const () as usize);
+        set(31, reserved as *const () as usize);
         set(0x20, timer_entry as *const () as usize);
         set(0x80, syscall_entry as *const () as usize);
         (*core::ptr::addr_of_mut!(IDT))[0x80].kind = 0xEE; // callable from ring 3

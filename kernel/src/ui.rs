@@ -1,14 +1,18 @@
 //! Desktop: menu bar, dock, animated windows and the built-in apps.
-use crate::{agent::{self, Agent}, apps::{Calc, Settings, Snake, THEMES}, clock, fs, gfx::Screen, interrupts::AI_RX, io::*, mem, net::Net, sched};
+use crate::{agent::{self, Agent}, apps::{Calc, Settings, Snake}, clock, fs, gfx::{mix, Canvas, Face, Fonts, Screen, CHEVRON, FILE, SEARCH}, theme::{Theme, DARK, LIGHT, WALLS}, gate::{Event, Gate, Mode}, perm, security, unix, interrupts::AI_RX, io::*, mem, net::Net, sched};
 use alloc::{format, string::{String, ToString}, vec::Vec};
 
 const TITLES: [&str; APPS] = ["Terminal", "Files", "Activity", "AI", "Editor", "Calculator", "Snake", "Settings"];
 const APPS: usize = 8;
-const COLORS: [u32; APPS] = [0x202228, 0x3696f0, 0x23a082, 0x8452eb, 0xf08a28, 0x3a3d46, 0x1f9d4c, 0x7d8290];
-const GLYPHS: [&str; APPS] = [">_", "[]", "%", "*", "Aa", "+=", "S~", "()"];
+const ART: [&[u8]; APPS] = [
+    include_bytes!("../assets/apps/terminal.rgba"), include_bytes!("../assets/apps/files.rgba"), include_bytes!("../assets/apps/activity.rgba"),
+    include_bytes!("../assets/apps/ai.rgba"), include_bytes!("../assets/apps/editor.rgba"), include_bytes!("../assets/apps/calculator.rgba"),
+    include_bytes!("../assets/apps/snake.rgba"), include_bytes!("../assets/apps/settings.rgba"),
+];
+const TITLE: i32 = 36;
 const STEPS: i32 = 14;
 const BOOT: u64 = 220;
-const ICON: i32 = 56;
+const ICON: i32 = 52;
 
 #[derive(Clone, Copy)]
 struct Win { x: i32, y: i32, w: i32, h: i32, open: bool, shown: i32, zoomed: bool, minimized: bool, vis: (i32, i32, i32, i32) }
@@ -47,11 +51,21 @@ pub struct Desktop {
     ai_partial: Vec<u8>,
     waiting: bool,
     viewing: Option<String>,
-    wall: Vec<u32>,
+    wall: Canvas,
+    frost: Canvas,
+    fonts: Fonts,
+    cache: [Option<Canvas>; APPS],
+    stale: [bool; APPS],
+    last_focus: Option<usize>,
     pub dirty: bool,
     shift: bool,
     extended: bool,
     calc: Calc,
+    history: Vec<String>,
+    gate: Gate,
+    user: String,
+    admin: bool,
+    idle_since: u64,
     snake: Snake,
     settings: Settings,
     mag: [i32; APPS],
@@ -62,26 +76,25 @@ pub struct Desktop {
     born: u64,
 }
 
-fn wallpaper(w: i32, h: i32, theme: usize) -> Vec<u32> {
-    const SKY: [[u32; 6]; 4] = [[22, 232, 24, 116, 64, 97], [8, 40, 30, 190, 80, 200], [10, 90, 40, 190, 50, 110], [30, 120, 32, 124, 40, 136]];
-    const HILLS: [[u32; 3]; 4] = [[0x5c3a78, 0x3e2c64, 0x241e48], [0x1f5f99, 0x17477a, 0x0f2f57], [0x2f7a52, 0x205c40, 0x123c2c], [0x585c68, 0x42454f, 0x2c2e36]];
-    let sky = SKY[theme];
-    let mut v = Vec::with_capacity((w * h) as usize);
+fn wallpaper(w: i32, h: i32, style: usize) -> Canvas {
+    let [top, bottom, hill] = WALLS[style].1;
+    let mut c = Canvas::new(w, h);
     // Two parabolas back to back make a smooth sine-like curve.
-    let wave = |x: i32, off: i32| { let p = (x + off).rem_euclid(1024); let q = p % 512; let v = q * (512 - q) * 36 / 65536; if p < 512 { v } else { -v } };
+    let wave = |x: i32, off: i32, period: i32| { let p = (x + off).rem_euclid(period); let half = period / 2; let q = p % half; let v = q * (half - q) * 160 / (half * half); if p < half { v } else { -v } };
     for y in 0..h {
+        let sky = mix(top, bottom, (y * 255 / h) as u32);
         for x in 0..w {
-            let t = y * 255 / h;
-            let ch = |i: usize| sky[i] + (sky[i + 1] - sky[i]) * t as u32 / 255;
-            let mut c = ch(0) << 16 | ch(2) << 8 | ch(4);
-            for (i, col) in HILLS[theme].iter().enumerate() {
-                let i = i as i32;
-                if y > h * (62 + 10 * i) / 100 + wave(x, i * 170) { c = *col; }
+            let mut px = sky;
+            for i in 0..3 {
+                let edge = h * (60 + 11 * i) / 100 + wave(x, i * 330, 1500 - i * 260);
+                if y >= edge - 1 { px = mix(px, mix(bottom, hill, 100 + 77 * i as u32), if y >= edge { 255 } else { 128 }); }
             }
-            v.push(c);
+            // A little noise hides banding.
+            let n = ((x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663)) >> 7) & 3;
+            c.px[(y * w + x) as usize] = px.saturating_add((n as u32 / 2) * 0x010101);
         }
     }
-    v
+    c
 }
 
 fn ticks() -> u64 { sched::TICKS.load(core::sync::atomic::Ordering::Relaxed).max(1) }
@@ -108,20 +121,22 @@ impl Desktop {
             let (x, y, w, h) = (60 + (i % 5) * 90, 60 + (i % 5) * 50, if i == 5 { 320 } else { 600 }, if i == 5 { 420 } else { 380 });
             Win { x, y, w, h, open: false, shown: 0, zoomed: false, minimized: false, vis: (x, y, w, h) }
         };
-        let mut d = Desktop { wins: core::array::from_fn(|i| win(i as i32)), order: [7, 6, 5, 4, 3, 2, 1, 0], resize: None, cwd: String::new(),
+        let wall = wallpaper(screen.w, screen.h, settings.wall);
+        let frost = wall.blurred(14);
+        let d = Desktop { wins: core::array::from_fn(|i| win(i as i32)), order: [7, 6, 5, 4, 3, 2, 1, 0], resize: None, cwd: String::new(),
             files_dir: String::new(), edit_name: String::new(), edit_text: String::new(), edit_status: "", proposal: None,
             agent: Agent::default(), net: Net::new(), mx: screen.w / 2, my: screen.h / 2,
             down: false, drag: None, term: Vec::new(), input: String::new(), ai_log: Vec::new(), ai_input: String::new(),
-            ai_partial: Vec::new(), waiting: false, viewing: None, wall: wallpaper(screen.w, screen.h, settings.theme), dirty: true, calc: Calc::default(), snake: Snake::default(), settings,
+            ai_partial: Vec::new(), waiting: false, viewing: None, wall, frost, fonts: Fonts::new(), cache: Default::default(), stale: [true; APPS], last_focus: None, dirty: true, calc: Calc::default(), history: Vec::new(), gate: Gate::new(), user: String::new(), admin: false, idle_since: ticks(), snake: Snake::default(), settings,
             mag: [0; APPS], bounce: [0; APPS], spotlight: None, spot_t: 0, toast: (String::new(), 0, 0), born: ticks(),
             shift: false, extended: false };
-        d.print("NovaOS 0.4 kernel shell. Type 'help'.");
         d
     }
 
     fn print(&mut self, s: &str) {
         log(s);
         push_wrapped(&mut self.term, s, 70);
+        self.stale[0] = true;
     }
 
     fn notify(&mut self, text: &str) {
@@ -146,7 +161,8 @@ impl Desktop {
 
     fn ask(&mut self, prompt: &str) {
         if self.waiting { self.print("AI is still answering."); return; }
-        push_wrapped(&mut self.ai_log, &format!("You: {prompt}"), 70);
+        push_wrapped(&mut self.ai_log, &format!("You: {prompt}"), 62);
+        self.stale[3] = true;
         self.proposal = None;
         match self.agent.ask(self.net.as_mut(), prompt) {
             Ok(networked) => {
@@ -159,13 +175,15 @@ impl Desktop {
     }
 
     fn answer(&mut self, text: &str) {
+        // A reply nobody is waiting for (for example, after sign-out) is dropped.
+        if !self.waiting { return; }
         self.waiting = false;
-        self.notify("AI replied");
+        self.stale[3] = true;
+        self.notify("The assistant replied");
         log(&format!("AI reply: {text}"));
-        push_wrapped(&mut self.ai_log, &format!("AI: {text}"), 70);
+        push_wrapped(&mut self.ai_log, &format!("AI: {text}"), 62);
         let wanted = text.lines().rev().find_map(|l| l.trim().strip_prefix("RUN: "));
         if let Some(cmd) = wanted.filter(|c| agent::allowed(c)) {
-            push_wrapped(&mut self.ai_log, &format!("Run '{cmd}'? Type y and Enter to allow."), 70);
             self.proposal = Some(cmd.to_string());
         }
         self.dirty = true;
@@ -184,16 +202,99 @@ impl Desktop {
         }
     }
 
-    /// Turns a shell argument into a full path.
-    fn path(&self, name: &str) -> String {
-        let mut parts: Vec<&str> = if name.starts_with('/') { Vec::new() } else { self.cwd.split('/').filter(|p| !p.is_empty()).collect() };
-        for p in name.split('/') {
-            match p { "" | "." => {} ".." => { parts.pop(); } _ => parts.push(p) }
+    fn may(&self, path: &str, write: bool) -> bool { perm::may(&self.user, self.admin, path, write) }
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> { if self.may(path, false) { fs::read(path) } else { None } }
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<(), &'static str> {
+        if !self.may(path, true) { return Err("permission denied"); }
+        fs::write(path, data)
+    }
+    fn list_dir(&self, dir: &str) -> Vec<(String, usize)> { if self.may(dir, false) { fs::list(dir) } else { Vec::new() } }
+    fn trash_dir(&self) -> String { format!("home/{}/.trash", self.user) }
+
+    /// Deleting moves a file into your own Trash; `-f` or a file already there is removed for good.
+    fn delete(&mut self, rest: &str) -> String {
+        let (force, name) = match rest.strip_prefix("-f ") { Some(n) => (true, n), None => (false, rest) };
+        let path = self.path(name);
+        if !self.may(&path, true) { return "permission denied".to_string(); }
+        let Some(data) = fs::read(&path) else { return "no such file".to_string() };
+        if force || path.starts_with(&self.trash_dir()) {
+            fs::remove(&path);
+            security::audit(&self.user, &format!("deleted {path}"));
+            return "deleted".to_string();
         }
-        parts.join("/")
+        match fs::write(&format!("{}/{}", self.trash_dir(), path.replace('/', "~")), &data) {
+            Ok(()) => { fs::remove(&path); "moved to Trash (restore with: trash, restore <name>)".to_string() }
+            Err(_) => "cannot move to Trash (path too long or disk full); use rm -f".to_string(),
+        }
+    }
+
+    fn restore(&mut self, name: &str) -> &'static str {
+        let from = format!("{}/{name}", self.trash_dir());
+        let to = name.replace('~', "/");
+        let Some(data) = fs::read(&from).filter(|_| !name.contains('/')) else { return "not in Trash" };
+        if fs::read(&to).is_some() { return "a file with that name exists again; rename it first"; }
+        match self.write_file(&to, &data) { Ok(()) => { fs::remove(&from); "restored" } Err(e) => e }
+    }
+
+    fn lock(&mut self) {
+        if self.gate.mode != Mode::Open { return; }
+        security::audit(&self.user, "locked the screen");
+        self.spotlight = None;
+        self.gate.show(Mode::Locked, &self.user.clone(), false);
+        self.dirty = true;
+    }
+
+    /// Forgets everything belonging to the session, so the next user sees none of it.
+    fn logout(&mut self) {
+        security::audit(&self.user, "signed out");
+        let _ = fs::sync();
+        // The session's programs and any pending AI request end with it.
+        for (id, _, user, _) in sched::list() { if user { sched::kill(id); } }
+        sched::take_console();
+        if let Some(net) = self.net.as_mut() { net.cancel(); }
+        self.ai_partial.clear();
+        for w in &mut self.wins { w.open = false; w.minimized = false; w.shown = 0; }
+        self.cache = Default::default();
+        self.term.clear(); self.history.clear(); self.input.clear(); self.ai_input.clear(); self.ai_log.clear(); self.ai_partial.clear();
+        self.proposal = None; self.waiting = false; self.agent = Agent::default(); self.cwd.clear(); self.files_dir.clear(); self.viewing = None;
+        self.edit_name.clear(); self.edit_text.clear(); self.calc = Calc::default(); self.spotlight = None; self.toast = (String::new(), 0, 0);
+        self.user.clear(); self.admin = false;
+        self.gate.show(Mode::Login, "", false);
+        self.dirty = true;
+    }
+
+    fn event(&mut self, e: Event) {
+        match e {
+            Event::SignedIn(u) => {
+                self.user = u.name;
+                self.admin = u.admin;
+                fs::format_if_blank();
+                let _ = fs::sync();
+                self.print(&format!("NovaOS 0.7. Signed in as {}. Type 'help' for commands.", self.user));
+                self.open(0);
+            }
+            Event::Done(msg) => { security::audit(&self.user, &msg); self.print(&msg); }
+            Event::Unlocked | Event::None => {}
+        }
+        self.idle_since = ticks();
+    }
+
+    /// Turns a shell argument into a full path.
+    fn path(&self, name: &str) -> String { agent::resolve(&self.cwd, name) }
+
+    /// Runs a command the model proposed and the user approved, from the root folder.
+    fn approve(&mut self) {
+        let Some(cmd) = self.proposal.take() else { return };
+        if !agent::allowed(&cmd) { return; }
+        security::audit(&self.user, &format!("allowed the assistant to run '{cmd}'"));
+        let keep = core::mem::take(&mut self.cwd);
+        self.open(0);
+        self.run(&cmd);
+        self.cwd = keep;
     }
 
     fn edit(&mut self, path: String) {
+        if !self.may(&path, false) { self.print("permission denied"); return; }
         self.edit_text = String::from_utf8_lossy(&fs::read(&path).unwrap_or_default()).to_string();
         self.edit_name = path;
         self.edit_status = "Esc saves";
@@ -202,6 +303,9 @@ impl Desktop {
 
     fn run(&mut self, line: &str) {
         self.print(&format!("$ {line}"));
+        if !line.is_empty() && self.history.last().map(String::as_str) != Some(line) { self.history.push(line.to_string()); }
+        if self.history.len() > 50 { self.history.remove(0); }
+        if self.unix(line) { return; }
         let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
         match cmd {
             "" => {}
@@ -209,33 +313,56 @@ impl Desktop {
                 Some(i) => self.open(i),
                 None => self.print("apps: terminal files activity ai editor calculator snake settings"),
             },
-            "help" => self.print("desktop: F1 search  open <app>\nfiles: ls cd pwd mkdir cat write rm edit sync format\nsystem: mem ps uptime vmtest lspci net tz date reboot shutdown\nprocesses: run <hello|count|spin|crash>  kill <pid>\nAI: ask <text>  ai url <http://..>  ai model <name>  ai off"),
-            "ls" => for (n, len) in fs::list(&self.path(rest)) { self.print(&format!("{len:>7}  {n}")) },
+            "help" => self.print("desktop: F1 search  open <app>\nfiles: ls cd pwd mkdir cat write rm cp mv touch edit sync format\nunix: echo grep wc head tail sort uniq history man whoami uname\npipes: ls | grep txt | wc -l    save: echo hi > a.txt  (>> adds)\nsystem: mem ps uptime vmtest lspci net tz date reboot shutdown\naccounts: users useradd passwd lock logout log\ntrash: trash restore emptytrash (rm -f deletes for good)\nprocesses: run <hello|count|spin|crash>  kill <pid>\nAI: ask <text>  ai url <http://..>  ai model <name>  ai off"),
+            "ls" if !self.may(&self.path(rest), false) => self.print("permission denied"),
+            "ls" => for (n, len) in self.list_dir(&self.path(rest)) { self.print(&format!("{len:>7}  {n}")) },
             "pwd" => self.print(&format!("/{}", self.cwd)),
             "cd" => {
                 let to = self.path(rest);
-                if fs::is_dir(&to) { self.cwd = to } else { self.print("no such folder") }
+                if !self.may(&to, false) { self.print("permission denied") } else if fs::is_dir(&to) { self.cwd = to } else { self.print("no such folder") }
             }
             "mkdir" => {
-                let r = fs::mkdir(&self.path(rest));
+                let to = self.path(rest);
+                let r = if self.may(&to, true) { fs::mkdir(&to) } else { Err("permission denied") };
                 self.print(r.map(|_| "folder created").unwrap_or_else(|e| e));
             }
-            "cat" => match fs::read(&self.path(rest)) {
+            "cat" if !self.may(&self.path(rest), false) => self.print("permission denied"),
+            "cat" => match self.read_file(&self.path(rest)) {
                 Some(d) => self.print(&String::from_utf8_lossy(&d)),
                 None => self.print("no such file"),
             },
             "write" => {
                 let (name, text) = rest.split_once(' ').unwrap_or((rest, ""));
-                let r = fs::write(&self.path(name), text.as_bytes());
+                let r = self.write_file(&self.path(name), text.as_bytes());
                 self.print(r.map(|_| "written").unwrap_or_else(|e| e));
             }
             "edit" if !rest.is_empty() => { let p = self.path(rest); self.edit(p) }
-            "rm" => { let p = self.path(rest); self.print(if fs::remove(&p) { "removed" } else { "no such file" }) }
+            "rm" => { let r = self.delete(rest); self.print(&r) }
+            "trash" => for (n, len) in fs::list(&self.trash_dir()) { self.print(&format!("{len:>7}  {n}")) },
+            "restore" => { let r = self.restore(rest); self.print(r) }
+            "emptytrash" => {
+                for (n, _) in fs::list(&self.trash_dir()) { fs::remove(&format!("{}/{n}", self.trash_dir())); }
+                security::audit(&self.user, "emptied the Trash");
+                self.print("Trash emptied");
+            }
+            "lock" => self.lock(),
+            "logout" => self.logout(),
+            "passwd" => { let me = self.user.clone(); self.gate.show(Mode::ChangePassword, &me, false) }
+            "useradd" => {
+                let (name, role) = rest.split_once(' ').unwrap_or((rest, ""));
+                if !self.admin { self.print("permission denied: administrators only") }
+                else if security::users().iter().any(|u| u.name == name) { self.print("that account already exists") }
+                else if let Err(e) = security::check_new(name, "placeholder", "placeholder") { self.print(e) }
+                else { self.gate.show(Mode::NewUser, name, role == "admin") }
+            }
+            "users" => for x in security::users() { self.print(&format!("{}{}", x.name, if x.admin { "  (administrator)" } else { "" })) },
+            "log" => if self.admin { for l in security::log().lines() { self.print(l) } } else { self.print("permission denied: administrators only") },
             "run" => {
                 let r = crate::programs().into_iter().find(|p| p.0 == rest).ok_or("no such program")
                     .and_then(|(name, code)| sched::spawn_user(name, code));
                 match r { Ok(id) => self.print(&format!("started pid {id}")), Err(e) => self.print(e) }
             }
+            "kill" if !self.admin => self.print("permission denied: administrators only"),
             "kill" => self.print(if rest.parse().is_ok_and(sched::kill) { "killed" } else { "no such user process" }),
             "net" => match &self.net {
                 Some(n) => { let t = n.ip.map_or("waiting for an address".into(), |ip| format!("e1000 up, address {ip}")); self.print(&t) }
@@ -243,6 +370,8 @@ impl Desktop {
             },
             "ai" => {
                 let (key, value) = rest.split_once(' ').unwrap_or((rest, ""));
+                if !self.admin { self.print("permission denied: administrators only"); return; }
+                security::audit(&self.user, "changed the AI settings");
                 let r = match key {
                     "url" if value.starts_with("http://") => fs::write("system/ai_url", value.as_bytes()),
                     "model" if !value.is_empty() => fs::write("system/ai_model", value.as_bytes()),
@@ -254,6 +383,7 @@ impl Desktop {
             "tz" => { let r = fs::write("system/tz", rest.as_bytes()); self.print(r.map(|_| "saved").unwrap_or_else(|e| e)) }
             "date" => { let (h, m) = clock::now(); self.print(&format!("{h:02}:{m:02}")) }
             "sync" => self.print(fs::sync().map(|_| "saved to disk").unwrap_or_else(|e| e)),
+            "format" if !self.admin => self.print("permission denied: administrators only"),
             "format" if rest == "yes" => self.print(fs::format().map(|_| "disk formatted and saved").unwrap_or_else(|e| e)),
             "format" => self.print("This ERASES the start of the first disk. Type: format yes"),
             "ask" if !rest.is_empty() => self.ask(rest),
@@ -278,15 +408,101 @@ impl Desktop {
         }
     }
 
+    /// Text produced by a command that can start a pipeline.
+    fn source(&mut self, stage: &str) -> Result<String, String> {
+        let (cmd, rest) = stage.split_once(' ').unwrap_or((stage, ""));
+        let args: Vec<&str> = rest.split_whitespace().collect();
+        let lines = |v: Vec<String>| v.iter().map(|l| format!("{l}\n")).collect::<String>();
+        let file = |d: &Self, name: &str| d.read_file(&d.path(name)).map(|v| String::from_utf8_lossy(&v).into_owned()).ok_or(format!("no such file: {name}"));
+        Ok(match cmd {
+            "echo" => format!("{rest}\n"),
+            "cat" => file(self, rest)?,
+            "ls" => lines(self.list_dir(&self.path(rest)).into_iter().map(|(n, _)| n).collect()),
+            "ps" => lines(sched::list().into_iter().map(|(id, n, _, t)| format!("{id:>3} {n:<10} {t} ticks")).collect()),
+            "history" => lines(self.history.clone()),
+            "whoami" => format!("{}\n", self.user),
+            "log" if self.admin => security::log(),
+            "uname" => if rest == "-a" { "NovaOS 0.7 x86_64 (own Rust kernel, not Linux)\n".to_string() } else { "NovaOS\n".to_string() },
+            "man" => format!("{}\n", unix::man(rest).ok_or("no manual entry (try: man grep, man pipe)")?),
+            _ if unix::is_filter(cmd) => {
+                // "grep text file" or "wc file": the last word is the file if it exists.
+                let needed = if cmd == "grep" { 2 } else { 1 };
+                let named = args.iter().filter(|a| !a.starts_with('-')).count() >= needed;
+                let name = args.last().filter(|_| named).ok_or("give a file, or pipe something in")?;
+                let text = file(self, name)?;
+                unix::filter(cmd, &args[..args.len() - 1], &text)?
+            }
+            _ => return Err(format!("{cmd}: cannot be used in a pipe")),
+        })
+    }
+
+    /// Handles pipes, redirection and the file commands. False if the line is something else.
+    fn unix(&mut self, line: &str) -> bool {
+        let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
+        if matches!(cmd, "write" | "ask" | "ai") { return false; }
+        let piped = line.contains(['|', '>']);
+        if matches!(cmd, "cp" | "mv") {
+            let r = match rest.split_once(' ') {
+                Some((from, _)) if cmd == "mv" && !self.may(&self.path(from), true) => Err("permission denied"),
+                Some((from, to)) => match self.read_file(&self.path(from)) {
+                    Some(data) => self.write_file(&self.path(to), &data).map(|_| {
+                        if cmd == "mv" && self.path(from) != self.path(to) { fs::remove(&self.path(from)); }
+                        "done"
+                    }),
+                    None => Err("no such file"),
+                },
+                None => Err("usage: cp <from> <to>"),
+            };
+            self.print(r.unwrap_or_else(|e| e));
+            return true;
+        }
+        if cmd == "touch" {
+            let p = self.path(rest);
+            let r = if self.read_file(&p).is_some() { Ok(()) } else { self.write_file(&p, b"") };
+            if let Err(e) = r { self.print(e) }
+            return true;
+        }
+        if !piped && !matches!(cmd, "echo" | "history" | "man" | "whoami" | "uname") && !unix::is_filter(cmd) { return false; }
+        let (body, target, append) = match line.split_once(">>") {
+            Some((b, t)) => (b, Some(t.trim()), true),
+            None => match line.split_once('>') { Some((b, t)) => (b, Some(t.trim()), false), None => (line, None, false) },
+        };
+        let mut stages = body.split('|').map(str::trim);
+        let result = self.source(stages.next().unwrap_or("")).and_then(|mut text| {
+            for stage in stages {
+                let mut words = stage.split_whitespace();
+                let name = words.next().unwrap_or("");
+                if !unix::is_filter(name) { return Err(format!("{name}: cannot read from a pipe")); }
+                text = unix::filter(name, &words.collect::<Vec<_>>(), &text)?;
+            }
+            Ok(text)
+        });
+        match (result, target) {
+            (Err(e), _) => self.print(&e),
+            (Ok(text), None) => self.print(text.trim_end_matches('\n')),
+            (Ok(_), Some("")) => self.print("name a file after >"),
+            (Ok(text), Some(name)) => {
+                let path = self.path(name);
+                let mut data = if append { self.read_file(&path).unwrap_or_default() } else { Vec::new() };
+                data.extend_from_slice(text.as_bytes());
+                if let Err(e) = self.write_file(&path, &data) { self.print(e) }
+            }
+        }
+        true
+    }
+
     pub fn key(&mut self, code: u8) {
+        self.idle_since = ticks();
+        if self.born != 0 { return; }
         if code == 0xE0 { self.extended = true; return; }
         // Arrow keys arrive as extended codes; they steer Snake.
         if core::mem::take(&mut self.extended) {
+            if self.gate.mode != Mode::Open { return; }
             let dir = match code { 0x48 => b'w', 0x50 => b's', 0x4B => b'a', 0x4D => b'd', _ => return };
-            if self.focused() == Some(6) { self.snake.key(dir); }
+            if self.focused() == Some(6) { self.snake.key(dir); self.stale[6] = true; self.dirty = true; }
             return;
         }
-        if code == 0x3B { // F1
+        if code == 0x3B && self.gate.mode == Mode::Open { // F1
             self.spotlight = if self.spotlight.is_some() { None } else { Some(String::new()) };
             self.dirty = true;
             return;
@@ -299,6 +515,11 @@ impl Desktop {
         let table = if self.shift { UP } else { LOW };
         let Some(&c) = table.get(code as usize) else { return };
         self.dirty = true;
+        if self.gate.mode != Mode::Open {
+            let e = self.gate.key(c);
+            self.event(e);
+            return;
+        }
         if let Some(query) = self.spotlight.as_mut() {
             match c {
                 0x1b => self.spotlight = None,
@@ -314,13 +535,14 @@ impl Desktop {
             return;
         }
         let Some(f) = self.focused() else { return };
+        self.stale[f] = true;
         if f == 5 { return self.calc.press(c); }
         if f == 6 { return self.snake.key(c); }
         if f == 4 {
             match c {
                 8 => { self.edit_text.pop(); self.edit_status = "Esc saves"; }
                 0x1b => {
-                    self.edit_status = match fs::write(&self.edit_name, self.edit_text.as_bytes()) { Ok(()) => "saved", Err(e) => e };
+                    self.edit_status = match self.write_file(&self.edit_name.clone(), self.edit_text.as_bytes()) { Ok(()) => "saved", Err(e) => e };
                     self.notify(&format!("{}: {}", self.edit_name, self.edit_status));
                 }
                 b'\n' | 32..=126 if self.edit_text.len() < 16_000 => { self.edit_text.push(c as char); self.edit_status = "Esc saves"; }
@@ -335,11 +557,8 @@ impl Desktop {
                 let line = core::mem::take(field);
                 let text = line.trim();
                 if f == 0 { self.run(text) }
-                else if let (Some(cmd), "y") = (self.proposal.clone(), text) {
-                    self.proposal = None;
-                    self.open(0);
-                    self.run(&cmd);
-                } else if !text.is_empty() { self.ask(text) }
+                else if self.proposal.is_some() && text == "y" { self.approve() }
+                else if !text.is_empty() { self.ask(text) }
             }
             32..=126 if field.len() < 200 => field.push(c as char),
             _ => {}
@@ -358,13 +577,13 @@ impl Desktop {
         }
     }
 
-    fn dock_x(&self, s: &Screen, i: usize) -> i32 { s.w / 2 - APPS as i32 * (ICON + 16) / 2 + i as i32 * (ICON + 16) + 8 }
+    fn dock_x(&self, s: &Screen, i: usize) -> i32 { s.w / 2 - APPS as i32 * (ICON + 12) / 2 + i as i32 * (ICON + 12) + 6 }
 
     fn icon_rect(&self, s: &Screen, i: usize) -> (i32, i32, i32, i32) { (self.dock_x(s, i), s.h - 72, ICON, ICON) }
 
     fn bounds(&self, s: &Screen, i: usize) -> (i32, i32, i32, i32) {
         let w = self.wins[i];
-        if w.zoomed { (0, 28, s.w, s.h - 28 - 90) } else { (w.x, w.y, w.w, w.h) }
+        if w.zoomed { (8, 36, s.w - 16, s.h - 36 - 90) } else { (w.x, w.y, w.w, w.h) }
     }
 
     pub fn mouse(&mut self, s: &Screen, dx: i32, dy: i32, down: bool) {
@@ -374,7 +593,10 @@ impl Desktop {
         let pressed = down && !self.down;
         self.down = down;
         if !down { self.drag = None; self.resize = None; }
-        if self.born != 0 { return; }
+        self.idle_since = ticks();
+        if self.born != 0 || self.gate.mode != Mode::Open { return; }
+        // The lock button in the menu bar.
+        if pressed && self.my < 28 && (s.w - 128..s.w - 96).contains(&self.mx) { self.lock(); return; }
         if pressed && self.spotlight.is_some() { self.spotlight = None; return; }
         if let Some(i) = self.resize {
             self.wins[i].w = (self.mx - self.wins[i].x).clamp(320, s.w);
@@ -399,35 +621,47 @@ impl Desktop {
             let (x, y, w, h) = self.bounds(s, i);
             if !self.wins[i].open || self.mx < x || self.mx >= x + w || self.my < y || self.my >= y + h { continue; }
             self.raise(i);
-            if self.my < y + 30 {
-                match (self.mx - x - 8) / 20 {
-                    0 if self.mx >= x + 8 => { self.wins[i].open = false; self.wins[i].minimized = false; }
-                    1 => { self.wins[i].open = false; self.wins[i].minimized = true; }
-                    2 => self.wins[i].zoomed = !self.wins[i].zoomed,
-                    _ if !self.wins[i].zoomed => self.drag = Some((i, self.mx - x, self.my - y)),
+            self.stale[i] = true;
+            let (cx, cy) = (self.mx - x, self.my - y);
+            if cy < TITLE {
+                // Window controls sit on the right: minimise, zoom, close.
+                match (w - cx - 6).div_euclid(30) {
+                    0 => { self.wins[i].open = false; self.wins[i].minimized = false; }
+                    1 => self.wins[i].zoomed = !self.wins[i].zoomed,
+                    2 => { self.wins[i].open = false; self.wins[i].minimized = true; }
+                    _ if !self.wins[i].zoomed => self.drag = Some((i, cx, cy)),
                     _ => {}
                 }
-            } else if self.mx >= x + w - 16 && self.my >= y + h - 16 && !self.wins[i].zoomed {
+            } else if cx >= w - 16 && cy >= h - 16 && !self.wins[i].zoomed {
                 self.resize = Some(i);
+            } else if i == 3 {
+                if self.proposal.is_some() && (h - 96..h - 60).contains(&cy) {
+                    if (24..114).contains(&cx) { self.approve(); }
+                    else if (122..212).contains(&cx) { self.proposal = None; push_wrapped(&mut self.ai_log, "Not run.", 62); }
+                }
             } else if i == 5 {
-                self.calc.click(self.mx - x, self.my - y, w, h);
+                self.calc.click(cx, cy, w, h);
             } else if i == 7 {
-                if self.settings.click(self.mx - x, self.my - y) { self.wall = wallpaper(s.w, s.h, self.settings.theme); }
-            } else if i == 1 {
-                let row = (self.my - y - 40) / 22;
+                if self.settings.click(cx, cy, w) {
+                    self.wall = wallpaper(s.w, s.h, self.settings.wall);
+                    self.frost = self.wall.blurred(14);
+                    self.stale = [true; APPS];
+                }
+            } else if i == 1 && cx >= 140 {
                 if self.viewing.is_some() { self.viewing = None; }
-                else if row == 0 {
+                else if cy < 72 {
                     let up = self.files_dir.rfind('/').unwrap_or(0);
                     self.files_dir.truncate(up);
-                } else if row > 0 {
-                    if let Some((name, _)) = fs::list(&self.files_dir).get(row as usize - 1) {
-                        let full = if self.files_dir.is_empty() { name.clone() } else { format!("{}/{name}", self.files_dir) };
-                        match full.strip_suffix('/') {
-                            Some(dir) => self.files_dir = dir.to_string(),
-                            None => self.viewing = Some(full),
-                        }
+                } else if let Some((name, _)) = self.list_dir(&self.files_dir).get(((cy - 72) / 30) as usize) {
+                    let full = if self.files_dir.is_empty() { name.clone() } else { format!("{}/{name}", self.files_dir) };
+                    match full.strip_suffix('/') {
+                        Some(dir) => self.files_dir = dir.to_string(),
+                        None => self.viewing = Some(full),
                     }
                 }
+            } else if i == 1 {
+                self.viewing = None;
+                self.files_dir.clear();
             }
             return;
         }
@@ -437,9 +671,11 @@ impl Desktop {
     pub fn step(&mut self, s: &Screen) -> bool {
         let (mut moving, now, motion) = (false, ticks(), self.settings.motion);
         if self.born != 0 {
-            if now >= self.born + BOOT { self.born = 0; self.open(0); }
+            if now >= self.born + BOOT { self.born = 0; }
             return true;
         }
+        // Lock after five minutes without input.
+        if self.gate.mode == Mode::Open && now > self.idle_since + 5 * 60 * 100 { self.lock(); }
         for i in 0..APPS {
             let to = self.bounds(s, i);
             let direct = !motion || self.drag.is_some_and(|d| d.0 == i) || self.resize == Some(i);
@@ -461,7 +697,8 @@ impl Desktop {
                 moving = true;
             }
         }
-        if self.focused() == Some(6) && self.spotlight.is_none() && self.wins[6].shown == STEPS { moving |= self.snake.step(now); }
+        if self.focused() == Some(6) && self.spotlight.is_none() && self.wins[6].shown == STEPS && self.snake.step(now) { self.stale[6] = true; moving = true; }
+        if now % 100 < 2 { self.stale[2] = true; self.stale[7] = true; }
         let spot = if self.spotlight.is_some() { STEPS } else { 0 };
         if self.spot_t != spot { self.spot_t = if motion { self.spot_t + (spot - self.spot_t).signum() * 2 } else { spot }; moving = true; }
         let slide = if now < self.toast.1 { 300 } else { 0 };
@@ -469,159 +706,289 @@ impl Desktop {
         moving
     }
 
-    fn splash(&self, s: &mut Screen) {
+    fn splash(&mut self, s: &mut Screen) {
         let t = (ticks() - self.born) as i32;
-        s.rect(0, 0, s.w, s.h, 0x000000);
-        let (cx, cy) = (s.w / 2, s.h / 2 - 40);
-        let size = lerp(40, 96, ease((t / 4).min(STEPS)));
-        s.round(cx - size / 2, cy - size / 2, size, size, size / 4, THEMES[self.settings.theme].1, 255);
-        s.text(cx - 16, cy - 16, "N", 0xffffff, 4);
-        s.round(cx - 100, cy + 100, 200, 8, 4, 0x333333, 255);
-        s.round(cx - 100, cy + 100, (t * 200 / BOOT as i32).clamp(8, 200), 8, 4, 0xffffff, 255);
+        let c = &mut s.back;
+        c.rect(0, 0, c.w, c.h, 0x101211);
+        let (cx, cy) = (c.w / 2, c.h / 2 - 40);
+        c.image(ART[3], cx - 48, cy - 48, 96);
+        let w = self.fonts.width(Face::Semi, 20, "NovaOS");
+        c.text(&mut self.fonts, Face::Semi, 20, cx - w / 2, cy + 56, "NovaOS", 0xecebe6);
+        c.round(cx - 90, cy + 108, 180, 4, 2, 0x2c302f, 255);
+        c.round(cx - 90, cy + 108, (t * 180 / BOOT as i32).clamp(4, 180), 4, 2, 0x5cc7b6, 255);
     }
 
-    fn content(&self, s: &mut Screen, i: usize, x: i32, y: i32, w: i32, h: i32) {
-        let cols = ((w - 24) / 8).max(1) as usize;
-        let rows = ((h - 70) / 18).max(1) as usize;
-        let clip = |t: &str| t.chars().take(cols).collect::<String>();
-        let log_view = |s: &mut Screen, log: &[String], prompt: String, fg: u32| {
-            for (n, line) in log[log.len().saturating_sub(rows)..].iter().enumerate() {
-                s.text(x + 12, y + 38 + n as i32 * 18, &clip(line), fg, 1);
-            }
-            let skip = prompt.chars().count().saturating_sub(cols);
-            s.text(x + 12, y + h - 24, &prompt.chars().skip(skip).collect::<String>(), fg, 1);
-        };
+    fn theme(&self) -> &'static Theme { if self.settings.dark { &DARK } else { &LIGHT } }
+
+    /// Renders one window into its own surface.
+    fn render(&mut self, i: usize, w: i32, h: i32, focused: bool) -> Canvas {
+        let t = self.theme();
+        let mut c = Canvas::new(w, h);
+        c.rect(0, 0, w, h, t.surface);
+        self.content(&mut c, i, t);
+        c.rect(0, 0, w, TITLE, t.surface);
+        c.rect(0, TITLE - 1, w, 1, t.line);
+        c.image(ART[i], 12, 8, 20);
+        c.text(&mut self.fonts, Face::Semi, 13, 38, 9, TITLES[i], if focused { t.text } else { t.muted });
+        let ink = if focused { t.text } else { t.muted };
+        c.rect(w - 81, 18, 10, 1, ink);
+        for (x, y, rw, rh) in [(w - 51, 13, 11, 1), (w - 51, 23, 11, 1), (w - 51, 13, 1, 11), (w - 41, 13, 1, 11)] { c.rect(x, y, rw, rh, ink); }
+        let cross = self.fonts.width(Face::Regular, 18, "\u{d7}");
+        c.text(&mut self.fonts, Face::Regular, 18, w - 15 - cross, 5, "\u{d7}", ink);
+        c
+    }
+
+    fn content(&mut self, c: &mut Canvas, i: usize, t: &'static Theme) {
+        let (w, h) = (c.w, c.h);
+        let f = &mut self.fonts;
         match i {
-            0 => log_view(s, &self.term, format!("$ {}_", self.input), 0x1e6e3c),
+            0 => {
+                c.rect(0, TITLE, w, h - TITLE, 0x131615);
+                let rows = ((h - TITLE - 40) / 19).max(1) as usize;
+                for (n, line) in self.term[self.term.len().saturating_sub(rows)..].iter().enumerate() {
+                    let color = if line.starts_with('$') { 0x8ee6d8 } else { 0xd6d8d2 };
+                    c.text(f, Face::Mono, 13, 14, TITLE + 8 + n as i32 * 19, line, color);
+                }
+                let n = c.text(f, Face::Mono, 13, 14, h - 26, "$ ", 0x5cc7b6);
+                let m = c.text(f, Face::Mono, 13, 14 + n, h - 26, &self.input, 0xffffff);
+                c.rect(14 + n + m + 1, h - 24, 7, 15, 0x5cc7b6);
+            }
             1 => {
+                c.rect(0, TITLE, 140, h - TITLE, t.side);
+                c.text(f, Face::Semi, 11, 16, TITLE + 12, "Places", t.muted);
+                c.round(8, TITLE + 32, 124, 28, 6, mix(t.side, t.accent, 45), 255);
+                c.icon(1, false, 16, TITLE + 38, t.accent);
+                c.text(f, Face::Regular, 13, 40, TITLE + 37, "Nova Disk", t.text);
                 if let Some(name) = &self.viewing {
+                    c.text(f, Face::Semi, 13, 156, TITLE + 10, &format!("\u{2190}  {name}"), t.accent);
                     let mut lines = Vec::new();
-                    push_wrapped(&mut lines, &String::from_utf8_lossy(&fs::read(name).unwrap_or_default()), cols);
-                    s.text(x + 12, y + 38, &format!("< {name} (click to go back)"), 0x0a6ef0, 1);
-                    for (n, l) in lines.iter().take(rows).enumerate() { s.text(x + 12, y + 62 + n as i32 * 18, l, 0x222222, 1); }
+                    push_wrapped(&mut lines, &String::from_utf8_lossy(&if perm::may(&self.user, self.admin, name, false) { fs::read(name).unwrap_or_default() } else { Vec::new() }), ((w - 180) / 8).max(8) as usize);
+                    for (n, l) in lines.iter().take(((h - 80) / 19).max(1) as usize).enumerate() { c.text(f, Face::Mono, 13, 156, 72 + n as i32 * 19, l, t.text); }
                 } else {
-                    s.text(x + 12, y + 42, &clip(&format!("/{}   (click here to go up)", self.files_dir)), 0x0a6ef0, 1);
-                    for (n, (name, len)) in fs::list(&self.files_dir).iter().take(rows.saturating_sub(1)).enumerate() {
-                        s.text(x + 12, y + 64 + n as i32 * 22, &clip(&format!("{name}  ({len} bytes)")), 0x222222, 1);
+                    let up = if self.files_dir.is_empty() { "Nova Disk".to_string() } else { format!("\u{2190}  {}", self.files_dir) };
+                    c.text(f, Face::Semi, 13, 156, TITLE + 10, &up, t.text);
+                    c.rect(140, 71, w - 140, 1, t.line);
+                    let items = if perm::may(&self.user, self.admin, &self.files_dir, false) { fs::list(&self.files_dir) } else { Vec::new() };
+                    if items.is_empty() { c.text(f, Face::Regular, 13, 156, 88, "This folder is empty.", t.muted); }
+                    for (n, (name, len)) in items.iter().take(((h - 76) / 30).max(0) as usize).enumerate() {
+                        let y = 72 + n as i32 * 30;
+                        if n % 2 == 1 { c.rect(140, y, w - 140, 30, mix(t.surface, t.side, 150)); }
+                        let folder = name.ends_with('/');
+                        c.icon(if folder { 1 } else { FILE }, false, 156, y + 7, if folder { t.accent } else { t.muted });
+                        c.text(f, Face::Regular, 13, 182, y + 6, name.trim_end_matches('/'), t.text);
+                        if folder { c.icon(CHEVRON, false, w - 30, y + 7, t.muted); }
+                        else {
+                            let size = format!("{len} B");
+                            let sw = f.width(Face::Regular, 13, &size);
+                            c.text(f, Face::Regular, 13, w - 16 - sw, y + 6, &size, t.muted);
+                        }
                     }
                 }
             }
             2 => {
                 let (hu, ht, fu, ft) = mem::stats();
-                let mut row = y + 40;
-                for (label, used, total) in [("Heap", hu, ht), ("Frames", fu, ft)] {
-                    s.text(x + 12, row, &format!("{label}: {used} / {total}"), 0x222222, 1);
-                    s.round(x + 12, row + 20, w - 24, 10, 5, 0xdddde2, 255);
-                    s.round(x + 12, row + 20, ((w - 24) as usize * used / total.max(1)).max(6) as i32, 10, 5, 0x23a082, 255);
-                    row += 44;
+                let half = (w - 44) / 2;
+                for (n, (label, used, total, unit)) in [("Kernel heap", hu / 1024, ht / 1024, "KiB"), ("Page frames", fu, ft, "frames")].iter().enumerate() {
+                    let x = 16 + n as i32 * (half + 12);
+                    c.round(x, 48, half, 84, 10, t.raised, 255);
+                    c.text(f, Face::Regular, 11, x + 14, 58, label, t.muted);
+                    c.text(f, Face::Semi, 20, x + 14, 74, &format!("{used}"), t.text);
+                    c.text(f, Face::Regular, 11, x + 14, 102, &format!("of {total} {unit}"), t.muted);
+                    c.round(x + 14, 120, half - 28, 4, 2, t.line, 255);
+                    c.round(x + 14, 120, ((half - 28) as usize * used / (*total).max(1)).max(4) as i32, 4, 2, t.accent, 255);
                 }
-                s.text(x + 12, row, &format!("Uptime: {} s", sched::uptime()), 0x222222, 1);
-                for (n, (id, name, _, t)) in sched::list().iter().take(rows.saturating_sub(6)).enumerate() {
-                    s.text(x + 12, row + 26 + n as i32 * 20, &format!("{id:>3} {name:<10} {t} CPU ticks"), 0x222222, 1);
+                c.text(f, Face::Semi, 11, 16, 148, "Process", t.muted);
+                c.text(f, Face::Semi, 11, w - 180, 148, "PID", t.muted);
+                c.text(f, Face::Semi, 11, w - 100, 148, "CPU ticks", t.muted);
+                c.rect(16, 168, w - 32, 1, t.line);
+                for (n, (id, name, _, ticks)) in sched::list().iter().take(((h - 180) / 26).max(0) as usize).enumerate() {
+                    let y = 174 + n as i32 * 26;
+                    c.text(f, Face::Regular, 13, 16, y, name, t.text);
+                    c.text(f, Face::Regular, 13, w - 180, y, &format!("{id}"), t.muted);
+                    c.text(f, Face::Regular, 13, w - 100, y, &format!("{ticks}"), t.text);
                 }
             }
-            5 => self.calc.draw(s, x, y, w, h, THEMES[self.settings.theme].1),
-            6 => self.snake.draw(s, x, y, w, h),
-            7 => self.settings.draw(s, x, y),
+            3 => {
+                let mut y = h - if self.proposal.is_some() { 172 } else { 80 };
+                for line in self.ai_log.iter().rev() {
+                    if y < TITLE + 4 { break; }
+                    let (mine, body) = match line.strip_prefix("You: ") { Some(b) => (true, b), None => (false, line.strip_prefix("AI: ").unwrap_or(line)) };
+                    let lw = f.width(Face::Regular, 13, body);
+                    if mine { c.round(w - lw - 40, y, lw + 24, 26, 12, t.accent, 255); c.text(f, Face::Regular, 13, w - lw - 28, y + 4, body, t.on_accent); }
+                    else { c.text(f, Face::Regular, 13, 18, y + 4, body, t.text); }
+                    y -= 28;
+                }
+                if self.ai_log.is_empty() {
+                    c.image(ART[3], w / 2 - 28, h / 2 - 82, 56);
+                    for (n, (face, size, text)) in [(Face::Semi, 15, "Ask Nova"), (Face::Regular, 13, "Commands it suggests run only after you allow them.")].iter().enumerate() {
+                        let tw = f.width(*face, *size, text);
+                        c.text(f, *face, *size, (w - tw) / 2, h / 2 - 18 + n as i32 * 26, text, if n == 0 { t.text } else { t.muted });
+                    }
+                }
+                if let Some(cmd) = &self.proposal {
+                    c.round(12, h - 136, w - 24, 84, 10, t.raised, 255);
+                    c.text(f, Face::Regular, 11, 24, h - 130, "The assistant wants to run", t.muted);
+                    c.text(f, Face::Mono, 13, 24, h - 113, cmd, t.text);
+                    c.round(24, h - 92, 90, 28, 6, t.accent, 255);
+                    c.text(f, Face::Semi, 13, 54, h - 87, "Allow", t.on_accent);
+                    c.round(122, h - 92, 90, 28, 6, t.side, 255);
+                    c.text(f, Face::Semi, 13, 152, h - 87, "Deny", t.text);
+                }
+                c.round(12, h - 44, w - 24, 32, 10, t.raised, 255);
+                let (text, color) = if self.waiting { ("Thinking\u{2026}", t.muted) } else if self.ai_input.is_empty() { ("Message the assistant", t.muted) } else { (self.ai_input.as_str(), t.text) };
+                c.text(f, Face::Regular, 13, 24, h - 37, text, color);
+            }
             4 => {
+                c.rect(0, TITLE, 44, h - TITLE, t.side);
+                let title = if self.edit_name.is_empty() { "No file open".to_string() } else { format!("{}  \u{b7}  {}", self.edit_name, self.edit_status) };
+                c.text(f, Face::Regular, 11, 56, TITLE + 8, &title, t.muted);
                 let mut lines = Vec::new();
-                push_wrapped(&mut lines, &format!("{}_", self.edit_text), cols);
-                s.text(x + 12, y + 38, &clip(&format!("/{}  [{}]", self.edit_name, self.edit_status)), 0x0a6ef0, 1);
-                for (n, l) in lines[lines.len().saturating_sub(rows)..].iter().enumerate() { s.text(x + 12, y + 62 + n as i32 * 18, l, 0x222222, 1); }
+                push_wrapped(&mut lines, &self.edit_text, ((w - 72) / 8).max(8) as usize);
+                let rows = ((h - 72) / 19).max(1) as usize;
+                let first = lines.len().saturating_sub(rows);
+                for (n, l) in lines[first..].iter().enumerate() {
+                    let y = 66 + n as i32 * 19;
+                    c.text(f, Face::Mono, 11, 14, y + 2, &format!("{:>2}", first + n + 1), t.muted);
+                    let lw = c.text(f, Face::Mono, 13, 56, y, l, t.text);
+                    if first + n + 1 == lines.len() { c.rect(57 + lw, y + 3, 2, 14, t.accent); }
+                }
             }
-            _ => {
-                let state = if self.waiting { "waiting for bridge..." } else { "> " };
-                let prompt = if self.waiting { state.into() } else { format!("{state}{}_", self.ai_input) };
-                log_view(s, &self.ai_log, prompt, 0x222222)
-            }
+            5 => self.calc.draw(c, f, t),
+            6 => self.snake.draw(c, f, t),
+            _ => self.settings.draw(c, f, t),
         }
-    }
-
-    fn window(&self, s: &mut Screen, i: usize, focused: bool) {
-        let (x, y, w, h) = self.wins[i].vis;
-        s.round(x - 2, y + 4, w + 4, h + 4, 14, 0, if focused { 80 } else { 40 });
-        s.round(x, y, w, h, 12, 0xf6f6f8, 255);
-        for (n, c) in [0xff5f57u32, 0xfebc2e, 0x28c840].iter().enumerate() {
-            s.round(x + 10 + n as i32 * 20, y + 9, 13, 13, 6, if focused { *c } else { 0xc8c8ce }, 255);
-        }
-        s.text(x + w / 2 - TITLES[i].len() as i32 * 4, y + 8, TITLES[i], 0x333333, 1);
-        s.rect(x, y + 30, w, 1, 0xd0d0d6);
-        self.content(s, i, x, y, w, h);
-        for d in [4, 8, 12] { s.rect(x + w - d, y + h - 4, 2, 2, 0x999999); s.rect(x + w - 4, y + h - d, 2, 2, 0x999999); }
     }
 
     pub fn draw(&mut self, s: &mut Screen) {
         if self.born != 0 { return self.splash(s); }
-        s.back.copy_from_slice(&self.wall);
+        let t = self.theme();
+        s.back.px.copy_from_slice(&self.wall.px);
+        if self.gate.mode != Mode::Open {
+            self.gate.draw(&mut s.back, &mut self.fonts, t);
+            let (hour, minute) = clock::now();
+            let time = format!("{hour:02}:{minute:02}");
+            let tw = self.fonts.width(Face::Semi, 34, &time);
+            s.back.text(&mut self.fonts, Face::Semi, 34, (s.w - tw) / 2, 40, &time, 0xffffff);
+            self.cursor(s);
+            return;
+        }
         let focused = self.focused();
+        if focused != self.last_focus {
+            for i in [focused, self.last_focus].into_iter().flatten() { self.stale[i] = true; }
+            self.last_focus = focused;
+        }
         for k in 0..APPS {
             let i = self.order[k];
             let shown = self.wins[i].shown;
-            if shown == 0 { continue; }
-            if shown == STEPS { self.window(s, i, focused == Some(i)); continue; }
-            let t = ease(shown);
+            if shown == 0 { self.cache[i] = None; continue; }
             let (x, y, w, h) = self.wins[i].vis;
-            let from = (x - 2, y, w + 4, h + 8);
-            // Minimized windows and first opens fly to or from the dock; closed ones shrink in place.
+            // While a zoom is still moving, keep scaling the old surface.
+            let size_changed = self.cache[i].as_ref().is_none_or(|c| (c.w, c.h) != (w, h));
+            if self.stale[i] || size_changed {
+                let surface = self.render(i, w, h, focused == Some(i));
+                self.cache[i] = Some(surface);
+                self.stale[i] = false;
+            }
+            let Some(surface) = &self.cache[i] else { continue };
+            if shown == STEPS {
+                s.back.shadow(x, y, w, h, if focused == Some(i) { 28 } else { 14 }, if focused == Some(i) { 120 } else { 80 });
+                s.back.blit(surface, (x, y, w, h), 10, 255);
+                continue;
+            }
+            let p = ease(shown);
+            let from = (x, y, w, h);
+            // Minimised windows and first opens fly to or from the dock; closed ones shrink in place.
             let to = if self.wins[i].minimized || self.wins[i].open {
                 let d = self.icon_rect(s, i);
-                (lerp(d.0, from.0, t), lerp(d.1, from.1, t), lerp(d.2, from.2, t), lerp(d.3, from.3, t))
+                (lerp(d.0, from.0, p), lerp(d.1, from.1, p), lerp(d.2, from.2, p), lerp(d.3, from.3, p))
             } else {
-                let (nw, nh) = (lerp(from.2 * 7 / 10, from.2, t), lerp(from.3 * 7 / 10, from.3, t));
-                (from.0 + (from.2 - nw) / 2, from.1 + (from.3 - nh) / 2, nw, nh)
+                let (nw, nh) = (lerp(w * 9 / 10, w, p), lerp(h * 9 / 10, h, p));
+                (x + (w - nw) / 2, y + (h - nh) / 2, nw, nh)
             };
-            s.begin_layer();
-            self.window(s, i, true);
-            s.end_layer(from, to, (t.clamp(0, 256) * 255 / 256) as u32);
+            s.back.blit(surface, to, 10, (p.clamp(0, 256) * 255 / 256) as u32);
         }
-        // Menu bar
-        s.round(0, 0, s.w, 28, 0, 0xf4f4fa, 220);
-        s.text(12, 6, "Nova", 0x000000, 1);
-        s.text(68, 6, self.focused().map_or("Desktop", |i| TITLES[i]), 0x333333, 1);
-        s.text(s.w - 124, 6, "Search", 0x333333, 1);
+        // Frosted panel: blurred wallpaper under a tint.
+        let dark = self.settings.dark;
+        let frosted = |c: &mut Canvas, frost: &Canvas, x: i32, y: i32, w: i32, h: i32, r: i32| {
+            let mut patch = Canvas::new(w, h);
+            for row in 0..h {
+                for col in 0..w {
+                    let src = frost.px[(((y + row).clamp(0, frost.h - 1)) * frost.w + (x + col).clamp(0, frost.w - 1)) as usize];
+                    patch.px[(row * w + col) as usize] = mix(src, if dark { 0x1c1e1d } else { 0xfbfaf7 }, 185);
+                }
+            }
+            c.blit(&patch, (x, y, w, h), r, 255);
+        };
+        let (sw, sh) = (s.w, s.h);
+        frosted(&mut s.back, &self.frost, 0, 0, sw, 28, 0);
+        let f = &mut self.fonts;
+        s.back.icon(3, false, 12, 6, t.accent);
+        s.back.text(f, Face::Semi, 13, 36, 5, focused.map_or("NovaOS", |i| TITLES[i]), t.text);
+        s.back.icon(SEARCH, false, sw - 84, 6, t.text);
+        // Padlock.
+        s.back.round(sw - 116, 7, 8, 9, 4, t.text, 255);
+        s.back.round(sw - 114, 9, 4, 7, 2, t.line, 255);
+        s.back.round(sw - 118, 13, 12, 9, 2, t.text, 255);
         let (hour, minute) = clock::now();
-        s.text(s.w - 52, 6, &format!("{hour:02}:{minute:02}"), 0x333333, 1);
-        // Dock with magnification
-        let tray = APPS as i32 * (ICON + 16) + 16;
-        s.round(s.w / 2 - tray / 2, s.h - 80, tray, 72, 20, 0xffffff, 90);
+        s.back.text(f, Face::Semi, 13, sw - 52, 5, &format!("{hour:02}:{minute:02}"), t.text);
+        // Dock
+        let tray = APPS as i32 * (ICON + 12) + 12;
+        s.back.shadow(sw / 2 - tray / 2, sh - 76, tray, 68, 16, 70);
+        frosted(&mut s.back, &self.frost, sw / 2 - tray / 2, sh - 76, tray, 68, 18);
+        let mut label = None;
         for i in 0..APPS {
             let x = self.dock_x(s, i);
-            let grow = self.mag[i];
+            let grow = self.mag[i] / 3;
             // A newly opened app hops twice in the dock.
             let age = ticks().saturating_sub(self.bounce[i]) as i32;
-            let hop = if self.bounce[i] != 0 && age < 44 && self.settings.motion { let p = age % 22; p * (22 - p) / 6 } else { 0 };
+            let hop = if self.bounce[i] != 0 && age < 44 && self.settings.motion { let p = age % 22; p * (22 - p) / 12 } else { 0 };
             let size = ICON + grow;
-            let (ix, iy) = (x - grow / 2, s.h - 16 - size - hop);
-            s.round(ix, iy, size, size, size / 4, COLORS[i], 255);
-            let scale = 2;
-            s.text(ix + size / 2 - GLYPHS[i].len() as i32 * 4 * scale, iy + size / 2 - 8 * scale, GLYPHS[i], 0xffffff, scale);
-            if self.wins[i].open || self.wins[i].minimized { s.round(x + ICON / 2 - 2, s.h - 14, 5, 5, 2, 0xffffff, 255); }
+            let (ix, iy) = (x - grow / 2, sh - 16 - size - hop);
+            s.back.image(ART[i], ix, iy, size);
+            if self.wins[i].open || self.wins[i].minimized { s.back.round(x + ICON / 2 - 2, sh - 13, 4, 4, 2, t.text, 255); }
+            if self.my > sh - 78 && self.mx >= x - 6 && self.mx < x + ICON + 6 { label = Some((i, x + ICON / 2, iy)); }
         }
+        if let Some((i, cx, top)) = label {
+            let f = &mut self.fonts;
+            let lw = f.width(Face::Regular, 13, TITLES[i]) + 20;
+            s.back.round(cx - lw / 2, top - 38, lw, 26, 7, t.raised, 255);
+            s.back.text(f, Face::Regular, 13, cx - lw / 2 + 10, top - 34, TITLES[i], t.text);
+        }
+        let f = &mut self.fonts;
         if self.toast.2 > 0 {
-            let x = s.w - self.toast.2;
-            s.round(x, 40, 288, 52, 12, 0xffffff, 230);
-            s.text(x + 12, 48, "Nova", 0x0a6ef0, 1);
-            s.text(x + 12, 68, &self.toast.0.chars().take(33).collect::<String>(), 0x222222, 1);
+            let x = sw - self.toast.2;
+            s.back.shadow(x, 40, 288, 56, 16, 80);
+            s.back.round(x, 40, 288, 56, 12, t.raised, 255);
+            s.back.text(f, Face::Semi, 13, x + 14, 46, "NovaOS", t.accent);
+            s.back.text(f, Face::Regular, 13, x + 14, 68, &self.toast.0.chars().take(38).collect::<String>(), t.text);
         }
         if self.spot_t > 0 {
-            let t = ease(self.spot_t.min(STEPS));
+            let p = ease(self.spot_t.min(STEPS));
             let query = self.spotlight.as_deref().unwrap_or("");
             let hits = matches(query);
-            let (x, y) = (s.w / 2 - 210, lerp(100, 140, t));
-            let a = (t * 240 / 256) as u32;
-            s.round(x, y, 420, 52 + hits.len() as i32 * 28, 14, 0xf4f4fa, a);
-            s.text(x + 16, y + 10, &format!("{query}_"), 0x202228, 2);
+            let (x, y, h) = (sw / 2 - 220, lerp(110, 132, p), 58 + hits.len() as i32 * 34);
+            s.back.shadow(x, y, 440, h, 32, (p * 130 / 256) as u32);
+            s.back.round(x, y, 440, h, 14, t.raised, (p * 255 / 256) as u32);
+            s.back.icon(SEARCH, false, x + 18, y + 18, t.muted);
+            let (text, color) = if query.is_empty() { ("Search apps", t.muted) } else { (query, t.text) };
+            s.back.text(f, Face::Regular, 18, x + 44, y + 12, text, color);
             for (n, i) in hits.iter().enumerate() {
-                let row = y + 48 + n as i32 * 28;
-                if n == 0 { s.round(x + 8, row, 404, 26, 8, 0x0a6ef0, a); }
-                s.text(x + 18, row + 5, TITLES[*i], if n == 0 { 0xffffff } else { 0x222222 }, 1);
+                let row = y + 50 + n as i32 * 34;
+                if n == 0 { s.back.round(x + 8, row, 424, 32, 8, t.accent, 255); }
+                let ink = if n == 0 { t.on_accent } else { t.text };
+                s.back.image(ART[*i], x + 17, row + 5, 22);
+                s.back.text(f, Face::Regular, 13, x + 46, row + 7, TITLES[*i], ink);
             }
         }
-        // Pointer
-        for row in 0..16 {
-            let width = if row < 11 { row + 1 } else { 16 - row };
-            s.rect(self.mx, self.my + row, width + 1, 1, 0x000000);
-            if width > 1 { s.rect(self.mx + 1, self.my + row, width - 1, 1, 0xffffff); }
+        self.cursor(s);
+    }
+
+    /// Pointer: a black arrow with a white rim.
+    fn cursor(&self, s: &mut Screen) {
+        for row in 0..17 {
+            let width = if row < 12 { row + 1 } else { (17 - row) * 2 };
+            s.back.rect(self.mx, self.my + row, width + 1, 1, 0xffffff);
+            if row > 1 && width > 2 && row < 16 { s.back.rect(self.mx + 1, self.my + row, width - 1, 1, 0x111111); }
         }
     }
 }

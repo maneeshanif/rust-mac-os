@@ -1,4 +1,4 @@
-# NovaOS 0.3
+# NovaOS 0.7
 
 A Mac-style, AI-native operating system in Rust, with original artwork.
 
@@ -41,14 +41,14 @@ The desktop app (`cargo run --release -p nova-os`) reads the same variables.
   (`run hello|count|spin|crash`, `ps`, `kill <pid>`)
 - Preemptive scheduler with per-process CPU time
 - Network: Intel e1000 driver, DHCP, TCP/IP, HTTP client (`net`)
-- File system with folders, saved to an ATA disk (`format yes` once)
+- File system with folders, saved to an ATA disk (a blank disk is formatted at first sign-in)
 - Desktop: Terminal, Files, Activity, AI, Editor; draggable and resizable windows
 - Clock (`tz 5` for Karachi), PCI list (`lspci`)
 
 Firmware (BIOS/UEFI) belongs to the machine; NovaOS boots through it using GRUB.
 
 ## Not in the kernel yet
-Multi-core, USB, Wi-Fi, HTTPS, sound, GPU drivers, user accounts, loading programs
+Multi-core, USB, Wi-Fi, HTTPS, sound, GPU drivers, loading programs
 from disk, a web browser. MCP exists only in the desktop app.
 The four programs are built into the kernel image.
 
@@ -65,3 +65,23 @@ Use a virtual machine. `format yes` overwrites the first ATA disk.
 - Dock magnification and launch hop, sliding notifications
 - F1 (or "Search" in the menu bar) finds and opens apps; `open <app>` does the same in Terminal
 - Calculator, Snake, and Settings (4 themes, animations on/off, clock offset)
+
+## New in 0.5: rebuilt visuals
+
+- Inter and JetBrains Mono text (anti-aliased, via `fontdue`) in place of the 8x8 bitmap font; Lucide icons.
+- Rounded corners, soft shadows, frosted top bar and dock, four calmer wallpapers, light and dark appearance.
+- Each window is drawn once into its own surface and reused until its content changes.
+- AI suggestions show Allow and Deny buttons. The path filter now resolves `.` and `..` first, closing a bypass into `system/`.
+- Fonts are trimmed to Latin characters; other scripts will not display. Licences are in `kernel/assets/`.
+
+## New in 0.7: accounts and data safety
+
+- **First start** asks you to create the administrator account. After that NovaOS opens at a sign-in screen.
+- **Accounts:** `useradd <name> [admin]`, `users`, `passwd`, `lock`, `logout`. The screen locks after five idle minutes; repeated wrong passwords are slowed down. Passwords are stored as salted PBKDF2-SHA256.
+- **Permissions:** standard users cannot open other users' `home/` folders or `system/`, or run administrator commands.
+- **Audit log:** `log` (administrators) records sign-ins, failures, locks, account changes, permanent deletions and allowed AI commands.
+- **Trash:** `rm` moves files to your Trash; `trash`, `restore <name>`, `emptytrash`, `rm -f`.
+- **Crash safety:** the disk keeps two copies and a save never overwrites the newest one. A faulty program is ended; a kernel crash restarts the machine.
+- Also `echo grep wc head tail sort uniq history man cp mv touch`, pipes and `>` / `>>`, and new app icons.
+
+Limits: the disk is **not encrypted**, so anyone with the disk image can read the files. Programs run from the built-in set only. It has been tested in the QEMU emulator, not on physical hardware. It is not yet ready for production or business data.
