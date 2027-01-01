@@ -4,6 +4,9 @@ pub struct Theme { pub surface: u32, pub side: u32, pub raised: u32, pub text: u
 pub const LIGHT: Theme = Theme { surface: 0xfbfaf7, side: 0xf0eee9, raised: 0xffffff, text: 0x1d1f1e, muted: 0x5c605d, accent: 0x0b6e62, on_accent: 0xffffff, line: 0xdedcd6, danger: 0xb3382c };
 pub const DARK: Theme = Theme { surface: 0x1c1e1d, side: 0x252827, raised: 0x2c302f, text: 0xecebe6, muted: 0xa3a7a2, accent: 0x5cc7b6, on_accent: 0x10201d, line: 0x3a3f3d, danger: 0xf08a7c };
 
+/// High contrast: black surfaces, white text, yellow accent.
+pub const CONTRAST: Theme = Theme { surface: 0x000000, side: 0x000000, raised: 0x101010, text: 0xffffff, muted: 0xffffff, accent: 0xffe600, on_accent: 0x000000, line: 0xffffff, danger: 0xff6b5e };
+
 /// Wallpapers: sky top, sky bottom, near hill.
 pub const WALLS: [(&str, [u32; 3]); 4] = [
     ("Lagoon", [0x123a44, 0x6fa89c, 0x0f3136]), ("Dusk", [0x22304f, 0xb58c86, 0x1d2238]),

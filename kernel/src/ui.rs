@@ -1,5 +1,5 @@
 //! Desktop: menu bar, dock, animated windows and the built-in apps.
-use crate::{files::{self, Act, Files}, agent::{self, Agent}, apps::{Calc, Settings, Snake}, clock, fs, gfx::{mix, Canvas, Face, Fonts, Screen, FILE, SEARCH}, theme::{Theme, DARK, LIGHT, WALLS}, gate::{Event, Gate, Mode}, perm, security, unix, interrupts::AI_RX, io::*, mem, net::Net, sched};
+use crate::{files::{self, Act, Files}, agent::{self, Agent}, apps::{Calc, Settings, Snake}, clock, fs, gfx::{mix, Canvas, Face, Fonts, Screen, FILE, SEARCH}, theme::{Theme, CONTRAST, DARK, LIGHT, WALLS}, gate::{Event, Gate, Mode}, perm, security, unix, pkg, firewall, interrupts::AI_RX, io::*, mem, net::Net, sched};
 use alloc::{format, string::{String, ToString}, vec::Vec};
 
 const TITLES: [&str; APPS] = ["Terminal", "Files", "Activity", "AI", "Editor", "Calculator", "Snake", "Settings"];
@@ -53,6 +53,10 @@ pub struct Desktop {
     ai_input: String,
     ai_partial: Vec<u8>,
     waiting: bool,
+    /// A package download is in progress.
+    fetching: bool,
+    magnify: bool,
+    contrast: bool,
     wall: Canvas,
     frost: Canvas,
     fonts: Fonts,
@@ -129,7 +133,7 @@ impl Desktop {
             files: Files::default(), clip: String::new(), ctrl: false, shoot: false, edit_name: String::new(), edit_text: String::new(), edit_status: "", proposal: None,
             agent: Agent::default(), net: Net::new(), mx: screen.w / 2, my: screen.h / 2,
             down: false, drag: None, term: Vec::new(), input: String::new(), ai_log: Vec::new(), ai_input: String::new(),
-            ai_partial: Vec::new(), waiting: false, wall, frost, fonts: Fonts::new(), cache: Default::default(), stale: [true; APPS], last_focus: None, dirty: true, calc: Calc::default(), history: Vec::new(), gate: Gate::new(), user: String::new(), admin: false, idle_since: ticks(), snake: Snake::default(), settings,
+            ai_partial: Vec::new(), waiting: false, fetching: false, magnify: false, contrast: false, wall, frost, fonts: Fonts::new(), cache: Default::default(), stale: [true; APPS], last_focus: None, dirty: true, calc: Calc::default(), history: Vec::new(), gate: Gate::new(), user: String::new(), admin: false, idle_since: ticks(), snake: Snake::default(), settings,
             mag: [0; APPS], bounce: [0; APPS], spotlight: None, spot_t: 0, toast: (String::new(), 0, 0), born: ticks(),
             shift: false, extended: false };
         d
@@ -163,6 +167,7 @@ impl Desktop {
 
     fn ask(&mut self, prompt: &str) {
         if self.waiting { self.print("AI is still answering."); return; }
+        if self.fetching { self.print("A download is still running."); return; }
         push_wrapped(&mut self.ai_log, &format!("You: {prompt}"), 62);
         self.stale[3] = true;
         self.proposal = None;
@@ -194,8 +199,15 @@ impl Desktop {
     /// Network progress and output from user processes.
     pub fn background(&mut self) {
         if let Some(done) = self.net.as_mut().and_then(Net::poll) {
-            let text = self.agent.reply(done);
-            self.answer(&text);
+            if core::mem::take(&mut self.fetching) {
+                let r = done.and_then(|data| pkg::install(&data).map_err(String::from));
+                let line = r.unwrap_or_else(|e| format!("not installed: {e}"));
+                security::audit(&self.user, &line);
+                self.print(&line);
+            } else {
+                let text = self.agent.reply(done);
+                self.answer(&text);
+            }
         }
         for line in sched::take_console() {
             self.print(line.trim_end());
@@ -250,6 +262,17 @@ impl Desktop {
     fn logout(&mut self) {
         security::audit(&self.user, "signed out");
         let _ = fs::sync();
+        self.end_session();
+        self.gate.show(Mode::Login, "", false);
+    }
+
+    pub fn recovery(&mut self) {
+        self.gate.recovering = true;
+        if self.gate.mode != Mode::Unlock { self.gate.show(Mode::Recovery, "", false); }
+        self.dirty = true;
+    }
+
+    fn end_session(&mut self) {
         // The session's programs and any pending AI request end with it.
         for (id, _, user, _) in sched::list() { if user { sched::kill(id); } }
         sched::take_console();
@@ -260,8 +283,7 @@ impl Desktop {
         self.term.clear(); self.history.clear(); self.input.clear(); self.ai_input.clear(); self.ai_log.clear(); self.ai_partial.clear();
         self.proposal = None; self.waiting = false; self.agent = Agent::default(); self.cwd.clear(); self.files = Files::default(); self.clip.clear();
         self.edit_name.clear(); self.edit_text.clear(); self.calc = Calc::default(); self.spotlight = None; self.toast = (String::new(), 0, 0);
-        self.user.clear(); self.admin = false;
-        self.gate.show(Mode::Login, "", false);
+        self.user.clear(); self.admin = false; self.fetching = false; self.magnify = false; self.contrast = false;
         self.dirty = true;
     }
 
@@ -272,7 +294,8 @@ impl Desktop {
                 self.admin = u.admin;
                 fs::format_if_blank();
                 let _ = fs::sync();
-                self.print(&format!("NovaOS 0.8. Signed in as {}. Type 'help' for commands.", self.user));
+                self.contrast = fs::read(&format!("home/{}/.contrast", self.user)).as_deref() == Some(b"on");
+                self.print(&format!("NovaOS 0.9. Signed in as {}. Type 'help' for commands.", self.user));
                 self.open(0);
             }
             Event::Done(msg) => { security::audit(&self.user, &msg); self.print(&msg); }
@@ -282,6 +305,13 @@ impl Desktop {
                 self.wall = wallpaper(self.wall.w, self.wall.h, self.settings.wall);
                 self.frost = self.wall.blurred(14);
                 self.stale = [true; APPS];
+            }
+            Event::Restored(what) => {
+                // The accounts and settings may all be different now, so start again from sign-in.
+                log(&what);
+                self.end_session();
+                self.event(Event::DiskOpened);
+                self.notify(&what);
             }
             Event::Unlocked | Event::None => {}
         }
@@ -322,7 +352,7 @@ impl Desktop {
                 Some(i) => self.open(i),
                 None => self.print("apps: terminal files activity ai editor calculator snake settings"),
             },
-            "help" => self.print("desktop: F1 search  F12 screenshot  ctrl+arrows snap  ctrl+c/x/v  open <app>\ndisk: df encrypt encrypt off\nfiles: ls cd pwd mkdir cat write rm cp mv touch edit sync format\nunix: echo grep wc head tail sort uniq history man whoami uname\npipes: ls | grep txt | wc -l    save: echo hi > a.txt  (>> adds)\nsystem: mem ps uptime vmtest lspci net tz date reboot shutdown\naccounts: users useradd passwd lock logout log\ntrash: trash restore emptytrash (rm -f deletes for good)\nprocesses: run <hello|count|spin|crash>  kill <pid>\nAI: ask <text>  ai url <http://..>  ai model <name>  ai off"),
+            "help" => self.print("desktop: F1 search  F12 screenshot  ctrl+arrows snap  ctrl+c/x/v  open <app>\nease of use: ctrl+m magnifier  contrast on|off\nsafety: backup  restore-backup  firewall\napps: app store | list | install | remove | update | fetch, then run <name>\ndisk: df encrypt encrypt off\nfiles: ls cd pwd mkdir cat write rm cp mv touch edit sync format\nunix: echo grep wc head tail sort uniq history man whoami uname\npipes: ls | grep txt | wc -l    save: echo hi > a.txt  (>> adds)\nsystem: mem ps uptime vmtest lspci net tz date reboot shutdown\naccounts: users useradd passwd lock logout log\ntrash: trash restore emptytrash (rm -f deletes for good)\nprocesses: run <hello|count|spin|crash>  kill <pid>\nAI: ask <text>  ai url <http://..>  ai model <name>  ai off"),
             "ls" if !self.may(&self.path(rest), false) => self.print("permission denied"),
             "ls" => for (n, len) in self.list_dir(&self.path(rest)) { self.print(&format!("{len:>7}  {n}")) },
             "pwd" => self.print(&format!("/{}", self.cwd)),
@@ -375,10 +405,33 @@ impl Desktop {
             "users" => for x in security::users() { self.print(&format!("{}{}", x.name, if x.admin { "  (administrator)" } else { "" })) },
             "log" => if self.admin { for l in security::log().lines() { self.print(l) } } else { self.print("permission denied: administrators only") },
             "run" => {
-                let r = crate::programs().into_iter().find(|p| p.0 == rest).ok_or("no such program")
-                    .and_then(|(name, code)| sched::spawn_user(name, code));
+                let r = crate::programs().into_iter().find(|p| p.0 == rest).map(|(name, code)| sched::spawn_user(name, code))
+                    .or_else(|| pkg::run(rest)).unwrap_or(Err("no such program (see: app list, app store)"));
                 match r { Ok(id) => self.print(&format!("started pid {id}")), Err(e) => self.print(e) }
             }
+            "app" => self.app(rest),
+            "firewall" if !self.admin => self.print("permission denied: administrators only"),
+            "firewall" => {
+                if !rest.is_empty() { security::audit(&self.user, &format!("firewall {rest}")); }
+                for l in firewall::command(rest) { self.print(&l) }
+            }
+            "backup" if !self.admin => self.print("permission denied: administrators only"),
+            "backup" => {
+                self.print("backing up...");
+                match fs::backup() {
+                    Ok(n) => { security::audit(&self.user, "made a backup"); self.print(&format!("backed up {n} files to the second disk")) }
+                    Err(e) => self.print(e),
+                }
+            }
+            "restore-backup" if !self.admin => self.print("permission denied: administrators only"),
+            "restore-backup" if rest == "yes" => { let e = self.gate.restore(None); self.event(e) }
+            "restore-backup" => self.print("This REPLACES every file and account with the backup. Type: restore-backup yes"),
+            "contrast" if rest == "on" || rest == "off" => {
+                let _ = fs::write(&format!("home/{}/.contrast", self.user), rest.as_bytes());
+                self.contrast = rest == "on";
+                self.stale = [true; APPS];
+            }
+            "contrast" => self.print("usage: contrast on | off     (magnifier: ctrl+m)"),
             "kill" if !self.admin => self.print("permission denied: administrators only"),
             "kill" => self.print(if rest.parse().is_ok_and(sched::kill) { "killed" } else { "no such user process" }),
             "net" => match &self.net {
@@ -425,6 +478,29 @@ impl Desktop {
         }
     }
 
+    fn app(&mut self, rest: &str) {
+        let (verb, name) = rest.split_once(' ').unwrap_or((rest, ""));
+        let changes = matches!(verb, "install" | "remove" | "update" | "fetch");
+        if changes && !self.admin { self.print("permission denied: administrators only"); return; }
+        let line = match verb {
+            "store" => { for l in pkg::store_list() { self.print(&l) } return; }
+            "list" => { for l in pkg::installed() { self.print(&l) } return; }
+            "install" => pkg::from_store(name).ok_or("not in the store (see: app store)").and_then(pkg::install).unwrap_or_else(String::from),
+            "remove" => if pkg::remove(name) { format!("removed {name}") } else { "that app is not installed".to_string() },
+            "update" => format!("updated {} app(s)", pkg::update()),
+            "fetch" => {
+                if self.waiting || self.fetching { self.print("the network is busy"); return; }
+                match self.net.as_mut().ok_or("no supported network card").and_then(|n| n.get(name)) {
+                    Ok(()) => { self.fetching = true; "downloading...".to_string() }
+                    Err(e) => e.to_string(),
+                }
+            }
+            _ => { self.print("usage: app store | list | install <name> | remove <name> | update | fetch <http://...>\nthen: run <name>"); return; }
+        };
+        if changes { security::audit(&self.user, &format!("app {rest}: {line}")); }
+        self.print(&line);
+    }
+
     /// Text produced by a command that can start a pipeline.
     fn source(&mut self, stage: &str) -> Result<String, String> {
         let (cmd, rest) = stage.split_once(' ').unwrap_or((stage, ""));
@@ -439,7 +515,7 @@ impl Desktop {
             "history" => lines(self.history.clone()),
             "whoami" => format!("{}\n", self.user),
             "log" if self.admin => security::log(),
-            "uname" => if rest == "-a" { "NovaOS 0.8 x86_64 (own Rust kernel, not Linux)\n".to_string() } else { "NovaOS\n".to_string() },
+            "uname" => if rest == "-a" { "NovaOS 0.9 x86_64 (own Rust kernel, not Linux)\n".to_string() } else { "NovaOS\n".to_string() },
             "man" => format!("{}\n", unix::man(rest).ok_or("no manual entry (try: man grep, man pipe)")?),
             _ if unix::is_filter(cmd) => {
                 // "grep text file" or "wc file": the last word is the file if it exists.
@@ -569,6 +645,7 @@ impl Desktop {
             }
             return;
         }
+        if self.ctrl && c.to_ascii_lowercase() == b'm' { self.magnify = !self.magnify; return; }
         let Some(f) = self.focused() else { return };
         self.stale[f] = true;
         if self.ctrl { return self.clipboard(f, c.to_ascii_lowercase()); }
@@ -825,7 +902,7 @@ impl Desktop {
         c.round(cx - 90, cy + 108, (t * 180 / BOOT as i32).clamp(4, 180), 4, 2, 0x5cc7b6, 255);
     }
 
-    fn theme(&self) -> &'static Theme { if self.settings.dark { &DARK } else { &LIGHT } }
+    fn theme(&self) -> &'static Theme { if self.contrast { &CONTRAST } else if self.settings.dark { &DARK } else { &LIGHT } }
 
     /// Renders one window into its own surface.
     fn render(&mut self, i: usize, w: i32, h: i32, focused: bool) -> Canvas {
@@ -945,7 +1022,7 @@ impl Desktop {
             let time = format!("{hour:02}:{minute:02}");
             let tw = self.fonts.width(Face::Semi, 34, &time);
             s.back.text(&mut self.fonts, Face::Semi, 34, (s.w - tw) / 2, 40, &time, 0xffffff);
-            self.cursor(s);
+            self.cursor(s, self.mx, self.my);
             return;
         }
         let focused = self.focused();
@@ -984,13 +1061,13 @@ impl Desktop {
             s.back.blit(surface, to, 10, (p.clamp(0, 256) * 255 / 256) as u32);
         }
         // Frosted panel: blurred wallpaper under a tint.
-        let dark = self.settings.dark;
+        let (dark, contrast) = (self.settings.dark || self.contrast, self.contrast);
         let frosted = |c: &mut Canvas, frost: &Canvas, x: i32, y: i32, w: i32, h: i32, r: i32| {
             let mut patch = Canvas::new(w, h);
             for row in 0..h {
                 for col in 0..w {
                     let src = frost.px[(((y + row).clamp(0, frost.h - 1)) * frost.w + (x + col).clamp(0, frost.w - 1)) as usize];
-                    patch.px[(row * w + col) as usize] = mix(src, if dark { 0x1c1e1d } else { 0xfbfaf7 }, 185);
+                    patch.px[(row * w + col) as usize] = mix(src, if dark { 0x1c1e1d } else { 0xfbfaf7 }, 185) & if contrast { 0 } else { 0xffffff };
                 }
             }
             c.blit(&patch, (x, y, w, h), r, 255);
@@ -1066,15 +1143,27 @@ impl Desktop {
             }
         }
         if core::mem::take(&mut self.shoot) { self.save_shot(&s.back); }
-        self.cursor(s);
+        if self.magnify { self.zoom(s); } else { self.cursor(s, self.mx, self.my); }
+    }
+
+    /// Magnifier: the quarter of the screen around the pointer, at twice the size.
+    fn zoom(&self, s: &mut Screen) {
+        let (w, h) = (s.w, s.h);
+        let ox = (self.mx - w / 4).clamp(0, w - w / 2);
+        let oy = (self.my - h / 4).clamp(0, h - h / 2);
+        let from = s.back.px.clone();
+        for y in 0..h {
+            for x in 0..w { s.back.px[(y * w + x) as usize] = from[((oy + y / 2) * w + ox + x / 2) as usize]; }
+        }
+        self.cursor(s, (self.mx - ox) * 2, (self.my - oy) * 2);
     }
 
     /// Pointer: a black arrow with a white rim.
-    fn cursor(&self, s: &mut Screen) {
+    fn cursor(&self, s: &mut Screen, x: i32, y: i32) {
         for row in 0..17 {
             let width = if row < 12 { row + 1 } else { (17 - row) * 2 };
-            s.back.rect(self.mx, self.my + row, width + 1, 1, 0xffffff);
-            if row > 1 && width > 2 && row < 16 { s.back.rect(self.mx + 1, self.my + row, width - 1, 1, 0x111111); }
+            s.back.rect(x, y + row, width + 1, 1, 0xffffff);
+            if row > 1 && width > 2 && row < 16 { s.back.rect(x + 1, y + row, width - 1, 1, 0x111111); }
         }
     }
 }

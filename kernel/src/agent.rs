@@ -53,9 +53,9 @@ impl Agent {
         Ok(true)
     }
 
-    pub fn reply(&mut self, body: Result<String, String>) -> String {
+    pub fn reply(&mut self, body: Result<Vec<u8>, String>) -> String {
         let text = body.and_then(|b| {
-            let v: Value = serde_json::from_str(&b).map_err(|_| "server sent something that is not JSON".to_string())?;
+            let v: Value = serde_json::from_slice(&b).map_err(|_| "server sent something that is not JSON".to_string())?;
             v["choices"][0]["message"]["content"].as_str().map(String::from).ok_or_else(|| "reply had no text".into())
         });
         match text {

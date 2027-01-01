@@ -1,4 +1,4 @@
-# NovaOS 0.8
+# NovaOS 0.9
 
 A Mac-style, AI-native operating system in Rust, with original artwork.
 
@@ -8,6 +8,16 @@ A Mac-style, AI-native operating system in Rust, with original artwork.
 | `llm/` | One AI client for any provider |
 | `bridge/` | Connects the booted OS to that AI client |
 | `desktop/` | Richer desktop app that runs on Windows/Mac/Linux (AI workers, MCP) |
+
+## New in 0.9
+
+- Apps as signed packages: `app store`, `app install <name>`, `app remove`, `app update`, `app fetch <http://...>`, then `run <name>`. The signature is checked at install and at every start, and older versions are refused.
+- Backup to a second disk: `backup`, `restore-backup yes`. The backup is encrypted if the system disk is.
+- Recovery mode: pick "NovaOS Recovery" in the boot menu. Restore the backup, go back to the previous save, or erase.
+- Outgoing firewall: `firewall on`, `firewall allow <ip:port>`.
+- Restore button in the Files Trash. Magnifier (Ctrl+M) and `contrast on`.
+
+`signing.key` signs app packages (`python3 tools/apps/make-store.py signing.key`). It is ignored by git. Keep it private.
 
 ## Boot it (Windows)
 Double-click `setup-windows.cmd` (installs QEMU the first time, then boots).

@@ -4,16 +4,16 @@ use alloc::{format, string::{String, ToString}};
 use core::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Mode { Open, Setup, Login, Locked, NewUser, ChangePassword, Unlock, SetDisk }
+pub enum Mode { Open, Setup, Login, Locked, NewUser, ChangePassword, Unlock, SetDisk, Recovery, Backup }
 
-pub enum Event { None, SignedIn(User), Unlocked, DiskOpened, Done(String) }
+pub enum Event { None, SignedIn(User), Unlocked, DiskOpened, Done(String), Restored(String) }
 
-pub struct Gate { pub mode: Mode, fields: [String; 3], at: usize, error: String, fails: u32, until: u64, target: String, admin: bool }
+pub struct Gate { pub mode: Mode, pub recovering: bool, fields: [String; 3], at: usize, error: String, fails: u32, until: u64, target: String, admin: bool }
 
 impl Gate {
     pub fn new() -> Self {
         let mode = if fs::locked() { Mode::Unlock } else { Self::start() };
-        Gate { mode, fields: Default::default(), at: 0, error: String::new(), fails: 0, until: 0, target: String::new(), admin: false }
+        Gate { mode, recovering: false, fields: Default::default(), at: 0, error: String::new(), fails: 0, until: 0, target: String::new(), admin: false }
     }
     fn start() -> Mode { if security::users().is_empty() { Mode::Setup } else { Mode::Login } }
     pub fn show(&mut self, mode: Mode, target: &str, admin: bool) {
@@ -34,6 +34,8 @@ impl Gate {
             Mode::ChangePassword => &[("Current password", true), ("New password", true), ("Confirm new password", true)],
             Mode::Unlock => &[("Disk password", true)],
             Mode::SetDisk => &[("New disk password", true), ("Confirm disk password", true)],
+            Mode::Recovery => &[("Administrator name", false), ("Administrator password", true), ("Type restore, rollback, erase or start", false)],
+            Mode::Backup => &[("Backup password", true)],
             Mode::Open => &[],
         }
     }
@@ -43,7 +45,7 @@ impl Gate {
         match c {
             b'\t' => self.at = (self.at + 1) % n,
             8 => { self.fields[self.at].pop(); }
-            0x1b if matches!(self.mode, Mode::NewUser | Mode::ChangePassword | Mode::SetDisk) => self.show(Mode::Open, "", false),
+            0x1b if matches!(self.mode, Mode::NewUser | Mode::ChangePassword | Mode::SetDisk | Mode::Backup) && !self.recovering => self.show(Mode::Open, "", false),
             b'\n' if self.at + 1 < n => self.at += 1,
             b'\n' => return self.submit(),
             32..=126 if self.fields[self.at].len() < 64 => self.fields[self.at].push(c as char),
@@ -108,7 +110,7 @@ impl Gate {
                     return self.fail("Wrong disk password.");
                 }
                 self.fails = 0;
-                self.show(Self::start(), "", false);
+                self.show(if self.recovering { Mode::Recovery } else { Self::start() }, "", false);
                 Event::DiskOpened
             }
             Mode::SetDisk => {
@@ -118,7 +120,39 @@ impl Gate {
                 self.show(Mode::Open, "", false);
                 Event::Done("the disk is now encrypted".to_string())
             }
+            Mode::Recovery => {
+                // Changing the disk needs an administrator, unless no account can be read.
+                if c != "start" && !security::users().is_empty() && !security::verify(&a, &b).is_some_and(|u| u.admin) {
+                    self.fails += 1;
+                    if self.fails >= 3 { self.until = now + 100 * ((self.fails - 2) as u64 * 5).min(60); }
+                    return self.fail("An administrator name and password are needed.");
+                }
+                self.fails = 0;
+                match c.as_str() {
+                    "start" => { self.recovering = false; self.show(Self::start(), "", false); Event::DiskOpened }
+                    "restore" => self.restore(None),
+                    "rollback" => match fs::rollback() { Ok(()) => self.finish("went back to the previous save"), Err(e) => self.fail(e) },
+                    "erase" => match fs::erase() { Ok(()) => self.finish("erased the disk"), Err(e) => self.fail(e) },
+                    _ => self.fail("Type restore, rollback, erase or start."),
+                }
+            }
+            Mode::Backup => self.restore(Some(&a)),
             Mode::Open => Event::None,
+        }
+    }
+    /// Leaves recovery or the session and goes to sign-in on the new files.
+    fn finish(&mut self, what: &str) -> Event {
+        security::audit("recovery", what);
+        let _ = fs::sync();
+        self.recovering = false;
+        self.show(Self::start(), "", false);
+        Event::Restored(what.to_string())
+    }
+    pub fn restore(&mut self, password: Option<&str>) -> Event {
+        match fs::restore(password) {
+            fs::Restore::Done(n) => self.finish(&format!("restored {n} files from the backup disk")),
+            fs::Restore::NeedsPassword => { self.show(Mode::Backup, "", false); Event::None }
+            fs::Restore::Failed(e) => { if self.mode == Mode::Open { Event::Done(e.to_string()) } else { self.fail(e) } }
         }
     }
     pub fn draw(&self, s: &mut Canvas, f: &mut Fonts, t: &Theme) {
@@ -130,6 +164,8 @@ impl Gate {
             Mode::ChangePassword => ("Change password", format!("For {}. Press Esc to cancel.", self.target)),
             Mode::Unlock => ("Unlock NovaOS", String::from("This disk is encrypted.")),
             Mode::SetDisk => ("Encrypt the disk", String::from("If you forget this password, the files are lost.")),
+            Mode::Recovery => ("NovaOS Recovery", String::from("restore: from backup disk. rollback: previous save.")),
+            Mode::Backup => ("Restore from backup", String::from("This backup is encrypted.")),
             Mode::Open => return,
         };
         let n = self.layout().len() as i32;

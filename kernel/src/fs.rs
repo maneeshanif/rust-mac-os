@@ -102,7 +102,7 @@ fn unique(parts: &[&[u8]]) -> [u8; 32] {
     h.finalize().into()
 }
 
-fn store(files: &BTreeMap<String, Vec<u8>>) -> Result<(), &'static str> {
+fn serialize(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, &'static str> {
     let size: usize = files.iter().map(|(n, b)| n.len() + b.len() + 6).sum();
     if size > capacity() { return Err("file system full"); }
     let mut data = Vec::with_capacity(size + 16);
@@ -112,36 +112,139 @@ fn store(files: &BTreeMap<String, Vec<u8>>) -> Result<(), &'static str> {
         data.extend_from_slice(&(body.len() as u32).to_le_bytes());
         data.extend_from_slice(body);
     }
-    let (old_seq, old_at) = CURRENT.with(|c| *c);
-    let seq = old_seq + 1;
-    let at = if old_at == second() { 0 } else { second() };
+    Ok(data)
+}
+
+/// Encrypts `data` if the disk is encrypted and builds its header.
+fn seal(magic: &[u8; 8], seq: u64, data: &mut Vec<u8>) -> Result<[u8; 512], &'static str> {
     let mut head = [0; 512];
-    head[..8].copy_from_slice(MAGIC);
+    head[..8].copy_from_slice(magic);
     head[12..20].copy_from_slice(&seq.to_le_bytes());
     if let Some((key, salt)) = KEY.with(|k| *k) {
-        let nonce = unique(&[&seq.to_le_bytes(), &data]);
+        let nonce = unique(&[magic, &seq.to_le_bytes(), data]);
         head[8..12].copy_from_slice(&((data.len() + 16) as u32).to_le_bytes());
         head[28] = 1;
         head[29..45].copy_from_slice(&salt);
         head[45..69].copy_from_slice(&nonce[..24]);
         let cipher = XChaCha20Poly1305::new(&key.into());
         let aad: Vec<u8> = head[..20].iter().chain(&head[28..45]).copied().collect();
-        let tag = cipher.encrypt_in_place_detached(XNonce::from_slice(&nonce[..24]), &aad, &mut data).map_err(|_| "encryption failed")?;
+        let tag = cipher.encrypt_in_place_detached(XNonce::from_slice(&nonce[..24]), &aad, data).map_err(|_| "encryption failed")?;
         data.extend_from_slice(&tag);
     } else {
         head[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
     }
-    head[20..28].copy_from_slice(&checksum(&data).to_le_bytes());
+    head[20..28].copy_from_slice(&checksum(data).to_le_bytes());
+    Ok(head)
+}
+
+/// Writes the body, then the header, so a half-written copy is never taken as whole.
+fn put(at: u32, head: &[u8; 512], data: &[u8]) -> Result<(), &'static str> {
     for (i, chunk) in data.chunks(512).enumerate() {
         let mut s = [0; 512];
         s[..chunk.len()].copy_from_slice(chunk);
         disk::write(at + 1 + i as u32, &s)?;
     }
     disk::flush()?;
-    disk::write(at, &head)?;
-    disk::flush()?;
+    disk::write(at, head)?;
+    disk::flush()
+}
+
+/// Decrypts a copy with `key` and reads the files in it.
+fn open_with(key: &[u8; 32], h: &[u8; 512], mut data: Vec<u8>) -> Option<BTreeMap<String, Vec<u8>>> {
+    if data.len() < 16 { return None; }
+    let tag = Tag::clone_from_slice(&data.split_off(data.len() - 16));
+    let aad: Vec<u8> = h[..20].iter().chain(&h[28..45]).copied().collect();
+    let cipher = XChaCha20Poly1305::new(&(*key).into());
+    cipher.decrypt_in_place_detached(XNonce::from_slice(&h[45..69]), &aad, &mut data, &tag).ok()?;
+    parse(&data)
+}
+
+fn store(files: &BTreeMap<String, Vec<u8>>) -> Result<(), &'static str> {
+    let mut data = serialize(files)?;
+    let (old_seq, old_at) = CURRENT.with(|c| *c);
+    let seq = old_seq + 1;
+    let at = if old_at == second() { 0 } else { second() };
+    let head = seal(MAGIC, seq, &mut data)?;
+    put(at, &head, &data)?;
     CURRENT.with(|c| *c = (seq, at));
     Ok(())
+}
+
+const BACKUP: &[u8; 8] = b"NOVABK01";
+
+fn backup_header() -> Result<[u8; 512], &'static str> {
+    if disk::sectors() < (1 + capacity() / 512) as u32 { return Err("no backup disk (attach a second disk at least as large as the storage)"); }
+    let mut h = [0; 512];
+    disk::read(0, &mut h)?;
+    Ok(h)
+}
+
+/// Copies every file to the second disk, encrypted if the system disk is.
+pub fn backup() -> Result<usize, &'static str> {
+    FS.with(|f| {
+        if !f.mounted { return Err("disk not formatted for NovaOS (run: format yes)"); }
+        let mut data = serialize(&f.files)?;
+        disk::on_backup(|| {
+            let old = backup_header()?;
+            // Never write over a disk that holds something else.
+            if &old[..8] != BACKUP && old.iter().any(|&b| b != 0) { return Err("the second disk is not blank and not a NovaOS backup"); }
+            let seq = if &old[..8] == BACKUP { sequence(&old) + 1 } else { 1 };
+            let head = seal(BACKUP, seq, &mut data)?;
+            put(0, &head, &data)?;
+            Ok(f.files.len())
+        })
+    })
+}
+
+pub enum Restore { Done(usize), NeedsPassword, Failed(&'static str) }
+
+/// Replaces every file with the backup. `password` is needed only when the backup
+/// was encrypted with a password other than the one now in use.
+pub fn restore(password: Option<&str>) -> Restore {
+    let read = FS.with(|_| disk::on_backup(|| {
+        let h = backup_header()?;
+        if &h[..8] != BACKUP { return Err("the second disk holds no backup"); }
+        body(0, &h).map(|d| (h, d)).ok_or("the backup is damaged")
+    }));
+    let (h, data) = match read { Ok(v) => v, Err(e) => return Restore::Failed(e) };
+    let (files, key) = if h[28] == 1 {
+        let mut salt = [0; 16];
+        salt.copy_from_slice(&h[29..45]);
+        let key = match password {
+            Some(p) => derive(p, &salt),
+            None => match KEY.with(|k| *k) { Some((k, s)) if s == salt => k, _ => return Restore::NeedsPassword },
+        };
+        match open_with(&key, &h, data) { Some(f) => (f, Some((key, salt))), None => return Restore::Failed("wrong backup password") }
+    } else {
+        match parse(&data) { Some(f) => (f, None), None => return Restore::Failed("the backup is damaged") }
+    };
+    let count = files.len();
+    // An encrypted system disk stays encrypted; an encrypted backup brings its password with it.
+    let before = KEY.with(|k| *k);
+    if key.is_some() { KEY.with(|k| *k = key); }
+    let old = FS.with(|f| core::mem::replace(&mut f.files, files));
+    FS.with(|f| f.mounted = true);
+    match rewrite_all() {
+        Ok(()) => Restore::Done(count),
+        Err(e) => { KEY.with(|k| *k = before); FS.with(|f| f.files = old); Restore::Failed(e) }
+    }
+}
+
+/// Goes back to the save before the newest one.
+pub fn rollback() -> Result<(), &'static str> {
+    let key = KEY.with(|k| *k);
+    let current = CURRENT.with(|c| *c);
+    let (at, h) = copies().into_iter().find(|(at, h)| *at != current.1 && sequence(h) < current.0).ok_or("there is no earlier save")?;
+    let data = body(at, &h).ok_or("the earlier save is damaged")?;
+    let files = if h[28] == 1 { key.and_then(|(k, _)| open_with(&k, &h, data)) } else { parse(&data) }.ok_or("the earlier save cannot be opened")?;
+    FS.with(|f| { f.files = files; store(&f.files)?; f.dirty = false; Ok(()) })
+}
+
+/// Deletes every file and account, and wipes both copies.
+pub fn erase() -> Result<(), &'static str> {
+    let old = FS.with(|f| core::mem::take(&mut f.files));
+    FS.with(|f| f.mounted = true);
+    rewrite_all().inspect_err(|_| FS.with(|f| f.files = old))
 }
 
 /// Zeroes every non-empty sector in a range, so no earlier copy stays readable.
@@ -197,11 +300,7 @@ pub fn unlock(password: &str) -> bool {
         let mut salt = [0; 16];
         salt.copy_from_slice(&h[29..45]);
         let key = derive(password, &salt);
-        let tag = Tag::clone_from_slice(&data.split_off(data.len() - 16));
-        let aad: Vec<u8> = h[..20].iter().chain(&h[28..45]).copied().collect();
-        let cipher = XChaCha20Poly1305::new(&key.into());
-        if cipher.decrypt_in_place_detached(XNonce::from_slice(&h[45..69]), &aad, &mut data, &tag).is_err() { continue; }
-        let Some(files) = parse(&data) else { continue };
+        let Some(files) = open_with(&key, &h, core::mem::take(&mut data)) else { continue };
         KEY.with(|k| *k = Some((key, salt)));
         CURRENT.with(|c| *c = (sequence(&h), at));
         LOCKED.with(|l| *l = false);

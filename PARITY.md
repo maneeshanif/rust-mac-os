@@ -12,21 +12,21 @@ All three other systems have every row, except where noted.
 | 4 | Storage bigger than 1 MB (8 MB so far) | DONE | 0.8 |
 | 5 | Disk encryption | DONE | 0.8 |
 | 6 | File manager: create, rename, copy, move, delete | DONE | 0.8 |
-| 7 | Trash from the file manager (restore is in Terminal) | PARTIAL | next |
+| 7 | Trash: delete and restore from the file manager | DONE | 0.9 |
 | 8 | Copy and paste (whole text, no selection yet) | PARTIAL | next |
 | 9 | Screenshots | DONE | 0.8 |
 | 10 | Window snapping | DONE | 0.8 |
 | 11 | Search for files by name, not only apps | DONE | 0.8 |
-| 12 | Install and remove apps | TODO | 2 |
-| 13 | Signed updates | TODO | 2 |
-| 14 | Backup and restore | TODO | 2 |
-| 15 | Recovery mode | TODO | 2 |
+| 12 | Install and remove apps (small command-line apps only) | PARTIAL | 0.9 |
+| 13 | Signed updates (apps only, not the OS itself) | PARTIAL | 0.9 |
+| 14 | Backup and restore (to a second disk) | DONE | 0.9 |
+| 15 | Recovery mode | DONE | 0.9 |
 | 16 | HTTPS inside the OS | TODO | 3 |
-| 17 | Firewall | TODO | 3 |
+| 17 | Firewall (outgoing; nothing listens for incoming) | DONE | 0.9 |
 | 18 | Web browser | TODO | 5 |
 | 19 | Text documents, spreadsheets, slides (Windows: paid) | TODO | 4 |
 | 20 | Photo, PDF and media viewers | TODO | 4 |
-| 21 | Accessibility (zoom, high contrast, screen reader) | TODO | 4 |
+| 21 | Accessibility: magnifier and high contrast (no screen reader) | PARTIAL | 0.9 |
 | 22 | Multi-core CPU | TODO | 6 |
 | 23 | USB keyboard, mouse and drives | TODO | 6 |
 | 24 | Sound | TODO | 7 |

@@ -9,6 +9,8 @@ mod apps;
 mod clock;
 mod disk;
 mod files;
+mod firewall;
+mod pkg;
 mod fs;
 mod gdt;
 mod gfx;
@@ -105,6 +107,7 @@ pub extern "C" fn kmain(info: *const u8) -> ! {
     let mut regions = [(0u64, 0u64); 32];
     let mut count = 0;
     let mut fb = None;
+    let mut recovery = false;
     let total = unsafe { *(info as *const u32) } as usize;
     let mut off = 8;
     while off + 8 <= total {
@@ -112,6 +115,10 @@ pub extern "C" fn kmain(info: *const u8) -> ! {
             let tag = info.add(off);
             let (kind, size) = (*(tag as *const u32), *(tag.add(4) as *const u32) as usize);
             if kind == 0 { break; }
+            if kind == 1 {
+                let text = core::slice::from_raw_parts(tag.add(8), size.saturating_sub(9));
+                recovery = text.windows(8).any(|w| w == b"recovery");
+            }
             if kind == 6 {
                 let entry = *(tag.add(8) as *const u32) as usize;
                 let mut e = 16;
@@ -149,6 +156,8 @@ pub extern "C" fn kmain(info: *const u8) -> ! {
     let mut desk = ui::Desktop::new(&screen);
     let mut packet = [0u8; 3];
     let mut have = 0;
+    // The "NovaOS Recovery" boot entry passes this word to the kernel.
+    if recovery { desk.recovery(); }
     let (mut last_second, mut last_frame) = (u64::MAX, 0);
     io::log("desktop ready");
     loop {

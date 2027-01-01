@@ -1,5 +1,18 @@
-//! ATA PIO driver for the primary master disk.
+//! ATA PIO driver for the two disks on the primary channel.
 use crate::io::*;
+use core::sync::atomic::{AtomicU8, Ordering};
+
+/// 0 = system disk, 1 = backup disk.
+static DRIVE: AtomicU8 = AtomicU8::new(0);
+
+/// Runs `f` against the backup disk. Call only with interrupts off (inside a
+/// `Lock`), so that no other task can read or write while the drive is switched.
+pub fn on_backup<R>(f: impl FnOnce() -> R) -> R {
+    DRIVE.store(1, Ordering::SeqCst);
+    let r = f();
+    DRIVE.store(0, Ordering::SeqCst);
+    r
+}
 
 fn wait(drq: bool) -> Result<(), &'static str> {
     for _ in 0..1_000_000 {
@@ -13,9 +26,12 @@ fn wait(drq: bool) -> Result<(), &'static str> {
 }
 
 fn command(lba: u32, cmd: u8) -> Result<(), &'static str> {
+    // Select the drive before waiting, so the status read belongs to it.
+    unsafe { outb(0x1F6, 0xE0 | DRIVE.load(Ordering::SeqCst) << 4) };
+    for _ in 0..4 { unsafe { inb(0x3F6) }; }
     wait(false)?;
     unsafe {
-        outb(0x1F6, 0xE0 | ((lba >> 24) & 0x0F) as u8);
+        outb(0x1F6, 0xE0 | DRIVE.load(Ordering::SeqCst) << 4 | ((lba >> 24) & 0x0F) as u8);
         outb(0x1F2, 1);
         outb(0x1F3, lba as u8);
         outb(0x1F4, (lba >> 8) as u8);

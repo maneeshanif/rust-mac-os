@@ -6,3 +6,5 @@ nova-disk.img
 *.iso
 *.img
 _to_delete/
+
+signing.key

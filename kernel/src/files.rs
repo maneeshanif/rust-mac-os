@@ -8,6 +8,11 @@ const BAR: i32 = 44;
 const SIDE: i32 = 140;
 const BUTTONS: [(&str, u8); 7] = [("New file", b'n'), ("Folder", b'f'), ("Rename", b'r'), ("Copy", b'c'), ("Cut", b'x'), ("Paste", b'v'), ("Delete", b'd')];
 
+/// In the Trash there is nothing to paste into, so that button restores instead.
+fn button(i: usize, in_trash: bool) -> Option<(&'static str, u8)> {
+    if in_trash && i == 5 { Some(("Restore", b'o')) } else { BUTTONS.get(i).copied() }
+}
+
 #[derive(Clone, Copy)]
 enum Ask { File, Folder, Rename }
 
@@ -161,6 +166,20 @@ impl Files {
         Ok(())
     }
 
+    /// Moves a Trash entry back to where it was deleted from.
+    fn put_back(&mut self, user: &str, admin: bool) -> Result<(), &'static str> {
+        if self.dir != format!("home/{user}/.trash") { return Err("Open the Trash first."); }
+        let from = self.selected(user, admin).ok_or("Select something first.")?;
+        // A deleted file or folder is stored under its old path with '~' for '/'.
+        let to = leaf(&from).replace('~', "/");
+        if exists(&to) { return Err("Something with that name is there again."); }
+        if !perm::may(user, admin, &to, true) { return Err("Permission denied."); }
+        transfer(user, admin, &from, &to, true)?;
+        security::audit(user, &format!("restored {to}"));
+        self.status = format!("Restored to {to}");
+        Ok(())
+    }
+
     fn command(&mut self, c: u8, user: &str, admin: bool) {
         self.status.clear();
         let picked = self.selected(user, admin);
@@ -178,6 +197,7 @@ impl Files {
             },
             b'v' => self.paste(user, admin),
             b'd' => self.delete(user, admin),
+            b'o' => self.put_back(user, admin),
             _ => Ok(()),
         };
         if let Err(e) = done { self.status = e.to_string(); }
@@ -228,7 +248,7 @@ impl Files {
         } else if cy >= h - BAR {
             if self.prompt.is_none() {
                 let bw = (w - SIDE - 16) / BUTTONS.len() as i32;
-                if let Some((_, key)) = BUTTONS.get(((cx - SIDE - 8) / bw.max(1)) as usize) { self.command(*key, user, admin); }
+                if let Some((_, key)) = button(((cx - SIDE - 8) / bw.max(1)) as usize, self.dir.ends_with("/.trash")) { self.command(key, user, admin); }
             }
         } else if cy < TOP {
             let up = parent(&self.dir).to_string();
@@ -312,7 +332,7 @@ impl Files {
             c.rect(x + 9 + m, h - 30, 2, 15, t.accent);
         } else {
             let bw = (w - SIDE - 16) / BUTTONS.len() as i32;
-            for (i, (label, _)) in BUTTONS.iter().enumerate() {
+            for (i, (label, _)) in (0..BUTTONS.len()).filter_map(|i| button(i, self.dir.ends_with("/.trash"))).enumerate() {
                 let x = SIDE + 8 + i as i32 * bw;
                 c.round(x + 2, h - 36, bw - 4, 28, 6, t.raised, 255);
                 let tw = f.width(Face::Regular, 11, label);

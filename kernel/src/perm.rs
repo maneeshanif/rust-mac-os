@@ -9,6 +9,7 @@ pub fn may(user: &str, admin: bool, path: &str, write: bool) -> bool {
     match parts.next() {
         Some("system") => false,
         Some("home") => match parts.next() { Some(owner) if !owner.is_empty() => owner == user, _ => !write },
+        Some("apps") => !write,
         _ => true,
     }
 }

@@ -143,10 +143,17 @@ impl Net {
 
     /// Starts a POST of a JSON body to <url><suffix>. The reply arrives from poll().
     pub fn post(&mut self, url: &str, suffix: &str, body: &str) -> Result<(), &'static str> {
+        self.send("POST", url, suffix, body)
+    }
+    /// Starts a GET of the URL.
+    pub fn get(&mut self, url: &str) -> Result<(), &'static str> { self.send("GET", url, "", "") }
+
+    fn send(&mut self, method: &str, url: &str, suffix: &str, body: &str) -> Result<(), &'static str> {
         if self.ip.is_none() { return Err("network has no address yet"); }
         if self.req.is_some() { return Err("a request is already running"); }
         let (ip, port, path) = parse_url(url).ok_or("url must look like http://10.0.2.2:11434/v1")?;
-        let head = format!("POST {}{suffix} HTTP/1.0\r\nHost: {ip}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        if !crate::firewall::permits(&ip.to_string(), port) { return Err("blocked by the firewall"); }
+        let head = format!("{method} {}{suffix} HTTP/1.0\r\nHost: {ip}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             path.trim_end_matches('/'), body.len());
         let mut out = head.into_bytes();
         out.extend_from_slice(body.as_bytes());
@@ -159,7 +166,7 @@ impl Net {
     }
 
     /// Drives the stack. Returns the HTTP body (or an error) when a request ends.
-    pub fn poll(&mut self) -> Option<Result<String, String>> {
+    pub fn poll(&mut self) -> Option<Result<Vec<u8>, String>> {
         self.iface.poll(now(), &mut self.dev, &mut self.sockets);
         match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
             Some(dhcpv4::Event::Configured(c)) => {
@@ -183,12 +190,17 @@ impl Net {
         let closed = matches!(socket.state(), tcp::State::CloseWait | tcp::State::Closed | tcp::State::TimeWait);
         if !late && !closed && req.reply.len() < 256 * 1024 { return None; }
         socket.close();
-        let reply = String::from_utf8_lossy(&self.req.take()?.reply).to_string();
-        Some(match reply.split_once("\r\n\r\n") {
-            Some((head, body)) if head.split(' ').nth(1) == Some("200") => Ok(body.to_string()),
-            Some((head, body)) => Err(format!("{} {body}", head.lines().next().unwrap_or(""))),
+        let reply = self.req.take()?.reply;
+        let split = reply.windows(4).position(|w| w == b"\r\n\r\n");
+        Some(match split {
+            Some(at) => {
+                let head = String::from_utf8_lossy(&reply[..at]).to_string();
+                let body = reply[at + 4..].to_vec();
+                if head.split(' ').nth(1) == Some("200") { Ok(body) }
+                else { Err(format!("{} {}", head.lines().next().unwrap_or(""), String::from_utf8_lossy(&body))) }
+            }
             None if late => Err("request timed out".into()),
-            None => Err("connection refused or closed (is the model server running?)".into()),
+            None => Err("connection refused or closed (is the server running?)".into()),
         })
     }
 }
